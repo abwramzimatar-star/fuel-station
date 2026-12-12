@@ -9,10 +9,26 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   db = await openDatabase(
     p.join(await getDatabasesPath(), 'station.db'),
-    version: 1,
+    version: 2,
+    onUpgrade: (d, o, n) async {
+      if (o < 2) {
+        await d.execute(
+            'ALTER TABLE nozzles ADD COLUMN active INTEGER DEFAULT 1');
+        await d.execute(
+            'CREATE TABLE IF NOT EXISTS fuel_prices(fuel TEXT PRIMARY KEY, retail REAL, wholesale REAL)');
+        await d.execute(
+            'INSERT OR IGNORE INTO fuel_prices(fuel, retail, wholesale) SELECT fuel, MAX(price), MAX(price) FROM nozzles GROUP BY fuel');
+      }
+    },
     onCreate: (d, v) async {
       await d.execute(
-          'CREATE TABLE nozzles(id TEXT PRIMARY KEY, name TEXT, fuel TEXT, price REAL, last REAL)');
+          'CREATE TABLE nozzles(id TEXT PRIMARY KEY, name TEXT, fuel TEXT, price REAL, last REAL, active INTEGER DEFAULT 1)');
+      await d.execute(
+          'CREATE TABLE fuel_prices(fuel TEXT PRIMARY KEY, retail REAL, wholesale REAL)');
+      await d.insert('fuel_prices',
+          {'fuel': 'بنزين', 'retail': 2.5, 'wholesale': 2.5});
+      await d.insert('fuel_prices',
+          {'fuel': 'ديزل', 'retail': 2.1, 'wholesale': 2.1});
       await d.execute(
           'CREATE TABLE shifts(id INTEGER PRIMARY KEY AUTOINCREMENT, worker TEXT, opened_at TEXT, closed_at TEXT, status TEXT, liters REAL, amount REAL, cash REAL, diff REAL, draft TEXT)');
       await d.execute(
@@ -91,7 +107,7 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> load() async {
-    final n = await db.query('nozzles', orderBy: 'id');
+    final n = await db.query('nozzles', where: 'active = 1', orderBy: 'id');
     final s = await db.query('shifts', where: "status = 'open'", limit: 1);
     final h = await db.query('shifts',
         where: "status = 'closed'", orderBy: 'id DESC', limit: 6);
@@ -118,7 +134,22 @@ class _HomeState extends State<Home> {
           onDone: load);
     }
     return Scaffold(
-      appBar: AppBar(title: Text(shift == null ? 'محطة المحروقات' : 'وردية مفتوحة')),
+      appBar: AppBar(
+        title: Text(shift == null ? 'محطة المحروقات' : 'وردية مفتوحة'),
+        actions: shift == null && !loading
+            ? [
+                IconButton(
+                  icon: const Icon(Icons.settings),
+                  tooltip: 'الأسعار والمسدسات',
+                  onPressed: () async {
+                    await Navigator.push(context,
+                        MaterialPageRoute(builder: (_) => const SettingsPage()));
+                    load();
+                  },
+                ),
+              ]
+            : null,
+      ),
       body: body,
     );
   }
@@ -481,6 +512,223 @@ class _ShiftViewState extends State<ShiftView> {
           ),
         ),
       ],
+    );
+  }
+}
+
+class SettingsPage extends StatefulWidget {
+  const SettingsPage({super.key});
+  @override
+  State<SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends State<SettingsPage> {
+  List<Map<String, Object?>> fuels = [];
+  List<Map<String, Object?>> nozzles = [];
+
+  @override
+  void initState() {
+    super.initState();
+    load();
+  }
+
+  Future<void> load() async {
+    final f = await db.query('fuel_prices', orderBy: 'fuel');
+    final n = await db.query('nozzles', where: 'active = 1', orderBy: 'id');
+    setState(() {
+      fuels = f;
+      nozzles = n;
+    });
+  }
+
+  void msg(String t) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
+  }
+
+  InputDecoration deco(String label) =>
+      InputDecoration(labelText: label, border: const OutlineInputBorder());
+
+  Future<void> fuelDialog({Map<String, Object?>? f}) async {
+    final name = TextEditingController(text: f == null ? '' : f['fuel'] as String);
+    final retail =
+        TextEditingController(text: f == null ? '' : fmt(f['retail'] as num));
+    final whole = TextEditingController(
+        text: f == null ? '' : fmt(f['wholesale'] as num));
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text(f == null ? 'إضافة نوع وقود' : 'تعديل الأسعار'),
+        content: SingleChildScrollView(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            TextField(
+                controller: name, enabled: f == null, decoration: deco('اسم الوقود')),
+            const SizedBox(height: 10),
+            TextField(
+                controller: retail,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: deco('سعر التجزئة للتر')),
+            const SizedBox(height: 10),
+            TextField(
+                controller: whole,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: deco('سعر الجملة للتر')),
+          ]),
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(c, false), child: const Text('إلغاء')),
+          FilledButton(
+              onPressed: () => Navigator.pop(c, true), child: const Text('حفظ')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final nm = name.text.trim();
+    final r = parse(retail.text);
+    final w = parse(whole.text);
+    if (nm.isEmpty || r == null || w == null || r < 0 || w < 0) {
+      msg('أدخل اسمًا وأسعارًا صحيحة');
+      return;
+    }
+    if (f == null) {
+      await db.insert('fuel_prices', {'fuel': nm, 'retail': r, 'wholesale': w},
+          conflictAlgorithm: ConflictAlgorithm.ignore);
+    } else {
+      await db.update('fuel_prices', {'retail': r, 'wholesale': w},
+          where: 'fuel = ?', whereArgs: [nm]);
+    }
+    await db.update('nozzles', {'price': r}, where: 'fuel = ?', whereArgs: [nm]);
+    await load();
+  }
+
+  Future<void> nozzleDialog({Map<String, Object?>? n}) async {
+    if (fuels.isEmpty) {
+      msg('أضف نوع وقود أولًا');
+      return;
+    }
+    final name = TextEditingController(text: n == null ? '' : n['name'] as String);
+    final init = TextEditingController(text: '0');
+    String? fuel =
+        n == null ? fuels.first['fuel'] as String : n['fuel'] as String;
+    final res = await showDialog<int>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text(n == null ? 'إضافة مسدس' : 'تعديل المسدس'),
+        content: StatefulBuilder(
+          builder: (c2, setS) => SingleChildScrollView(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              TextField(controller: name, decoration: deco('اسم المسدس')),
+              const SizedBox(height: 10),
+              DropdownButtonFormField<String>(
+                value: fuel,
+                decoration: deco('نوع الوقود'),
+                items: [
+                  for (final f in fuels)
+                    DropdownMenuItem(
+                        value: f['fuel'] as String, child: Text(f['fuel'] as String)),
+                ],
+                onChanged: (v) => setS(() => fuel = v),
+              ),
+              if (n == null) ...[
+                const SizedBox(height: 10),
+                TextField(
+                    controller: init,
+                    keyboardType:
+                        const TextInputType.numberWithOptions(decimal: true),
+                    decoration: deco('قراءة العداد الحالية')),
+              ],
+            ]),
+          ),
+        ),
+        actions: [
+          if (n != null)
+            TextButton(
+                onPressed: () => Navigator.pop(c, 2),
+                child: const Text('حذف', style: TextStyle(color: Colors.red))),
+          TextButton(
+              onPressed: () => Navigator.pop(c, 0), child: const Text('إلغاء')),
+          FilledButton(
+              onPressed: () => Navigator.pop(c, 1), child: const Text('حفظ')),
+        ],
+      ),
+    );
+    if (res == null || res == 0) return;
+    if (res == 2 && n != null) {
+      await db.update('nozzles', {'active': 0},
+          where: 'id = ?', whereArgs: [n['id']]);
+      await load();
+      return;
+    }
+    final nm = name.text.trim();
+    if (nm.isEmpty || fuel == null) {
+      msg('أدخل اسم المسدس');
+      return;
+    }
+    final price = (fuels.firstWhere((x) => x['fuel'] == fuel)['retail'] as num)
+        .toDouble();
+    if (n == null) {
+      final r0 = parse(init.text);
+      if (r0 == null || r0 < 0) {
+        msg('أدخل قراءة صحيحة');
+        return;
+      }
+      await db.insert('nozzles', {
+        'id': 'n${DateTime.now().millisecondsSinceEpoch}',
+        'name': nm,
+        'fuel': fuel,
+        'price': price,
+        'last': r0,
+        'active': 1,
+      });
+    } else {
+      await db.update('nozzles', {'name': nm, 'fuel': fuel, 'price': price},
+          where: 'id = ?', whereArgs: [n['id']]);
+    }
+    await load();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('الأسعار والمسدسات')),
+      body: ListView(
+        padding: const EdgeInsets.all(14),
+        children: [
+          const Text('أسعار الوقود',
+              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+          for (final f in fuels)
+            Card(
+              child: ListTile(
+                title: Text(f['fuel'] as String),
+                subtitle: Text(
+                    'تجزئة: ${fmt(f['retail'] as num)} – جملة: ${fmt(f['wholesale'] as num)}'),
+                trailing: const Icon(Icons.edit),
+                onTap: () => fuelDialog(f: f),
+              ),
+            ),
+          OutlinedButton(
+              onPressed: () => fuelDialog(), child: const Text('إضافة نوع وقود')),
+          const SizedBox(height: 22),
+          const Text('المسدسات',
+              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+          for (final n in nozzles)
+            Card(
+              child: ListTile(
+                title: Text(n['name'] as String),
+                subtitle: Text(
+                    '${n['fuel']} – ${fmt(n['price'] as num)} للتر – آخر قراءة ${fmt(n['last'] as num)}'),
+                trailing: const Icon(Icons.edit),
+                onTap: () => nozzleDialog(n: n),
+              ),
+            ),
+          OutlinedButton(
+              onPressed: () => nozzleDialog(), child: const Text('إضافة مسدس')),
+          const SizedBox(height: 10),
+          const Text(
+              'تغيير الأسعار يسري على الورديات الجديدة فقط، والورديات المغلقة تحتفظ بأسعارها.',
+              style: TextStyle(fontSize: 13)),
+        ],
+      ),
     );
   }
 }
