@@ -496,6 +496,7 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
   final TextEditingController _cashController = TextEditingController();
   bool _loading = true;
   bool _saving = false;
+  String? _loadError;
   late final String _shiftStartedAt;
 
   @override
@@ -509,28 +510,40 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
   }
 
   Future<void> _loadNozzles() async {
-    setState(() => _loading = true);
-    final nozzles = await StationDatabase.instance.getNozzles(onlyActive: true);
-
-    for (final c in _currentControllers.values) {
-      c.dispose();
-    }
-    for (final c in _returnControllers.values) {
-      c.dispose();
-    }
-    _currentControllers.clear();
-    _returnControllers.clear();
-
-    for (final nozzle in nozzles) {
-      _currentControllers[nozzle.id] = TextEditingController();
-      _returnControllers[nozzle.id] = TextEditingController();
-    }
-
-    if (!mounted) return;
     setState(() {
-      _nozzles = nozzles;
-      _loading = false;
+      _loading = true;
+      _loadError = null;
     });
+    try {
+      final nozzles = await StationDatabase.instance.getNozzles(onlyActive: true);
+      if (!mounted) return;
+
+      for (final c in _currentControllers.values) {
+        c.dispose();
+      }
+      for (final c in _returnControllers.values) {
+        c.dispose();
+      }
+      _currentControllers.clear();
+      _returnControllers.clear();
+
+      for (final nozzle in nozzles) {
+        _currentControllers[nozzle.id] = TextEditingController();
+        _returnControllers[nozzle.id] = TextEditingController();
+      }
+
+      setState(() {
+        _nozzles = nozzles;
+        _loading = false;
+      });
+    } catch (error) {
+      debugPrint('Failed to load nozzles for shift: $error');
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _loadError = 'تعذر تحميل المسدسات. تحقق من قاعدة البيانات وحاول مجدداً.';
+      });
+    }
   }
 
   @override
@@ -690,7 +703,22 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
       appBar: AppBar(title: const Text('وردية مفتوحة')),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : Column(
+          : _loadError != null
+              ? Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(_loadError!),
+                      const SizedBox(height: 8),
+                      FilledButton.icon(
+                        onPressed: _loadNozzles,
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('إعادة المحاولة'),
+                      ),
+                    ],
+                  ),
+                )
+              : Column(
               children: [
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
@@ -1194,6 +1222,7 @@ class NozzlesManagerTab extends StatefulWidget {
 class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
   List<NozzleRecord> _nozzles = [];
   bool _loading = true;
+  String? _loadError;
 
   @override
   void initState() {
@@ -1202,13 +1231,25 @@ class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
   }
 
   Future<void> _load() async {
-    setState(() => _loading = true);
-    final list = await StationDatabase.instance.getNozzles(onlyActive: false);
-    if (!mounted) return;
     setState(() {
-      _nozzles = list;
-      _loading = false;
+      _loading = true;
+      _loadError = null;
     });
+    try {
+      final list = await StationDatabase.instance.getNozzles(onlyActive: false);
+      if (!mounted) return;
+      setState(() {
+        _nozzles = list;
+        _loading = false;
+      });
+    } catch (error) {
+      debugPrint('Failed to load nozzles: $error');
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _loadError = 'تعذر تحميل المسدسات. تحقق من قاعدة البيانات وحاول مجدداً.';
+      });
+    }
   }
 
   Future<void> _showNozzleDialog({NozzleRecord? existing}) async {
@@ -1344,7 +1385,22 @@ class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
-          : ListView.builder(
+          : _loadError != null
+              ? Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(_loadError!),
+                      const SizedBox(height: 8),
+                      FilledButton.icon(
+                        onPressed: _load,
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('إعادة المحاولة'),
+                      ),
+                    ],
+                  ),
+                )
+              : ListView.builder(
               padding: const EdgeInsets.all(16),
               itemCount: _nozzles.length,
               itemBuilder: (context, index) {
