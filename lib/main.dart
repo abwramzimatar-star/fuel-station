@@ -346,6 +346,29 @@ class StationDatabase {
     await db.transaction((txn) async {
       await txn.delete('shift_nozzle_details', where: 'shift_id = ?', whereArgs: [shiftId]);
       await txn.delete('shift_closures', where: 'id = ?', whereArgs: [shiftId]);
+
+      final nozzles = await txn.query('nozzles', columns: ['id', 'title']);
+      for (final nozzle in nozzles) {
+        final id = nozzle['id'] as int;
+        final title = nozzle['title'] as String;
+        final remainingDetails = await txn.query(
+          'shift_nozzle_details',
+          columns: ['current_reading'],
+          where: 'nozzle_title = ?',
+          whereArgs: [title],
+          orderBy: 'shift_id DESC, id DESC',
+          limit: 1,
+        );
+        await txn.update(
+          'nozzles',
+          {
+            'previous_reading':
+                remainingDetails.isEmpty ? null : remainingDetails.first['current_reading'],
+          },
+          where: 'id = ?',
+          whereArgs: [id],
+        );
+      }
     });
   }
 
@@ -617,6 +640,11 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
         const SnackBar(content: Text('تم إغلاق الوردية وحفظ التفاصيل في السجل')),
       );
       widget.onShiftClosed();
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('تعذر حفظ الوردية. تحقق من القيم وحاول مرة أخرى')),
+      );
     } finally {
       if (mounted) {
         setState(() => _saving = false);
@@ -1141,10 +1169,37 @@ class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
 
     if (saved != true) return;
     final price = double.tryParse(priceCtrl.text.trim());
-    if (titleCtrl.text.trim().isEmpty || price == null || price <= 0) return;
+    if (titleCtrl.text.trim().isEmpty) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('أدخل اسم المضخة أو المسدس')),
+      );
+      return;
+    }
+    if (price == null || price <= 0) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('أدخل سعر لتر صحيحاً')),
+      );
+      return;
+    }
 
     final prevText = prevCtrl.text.trim();
     final prevReading = prevText.isEmpty ? null : double.tryParse(prevText);
+    if (prevText.isNotEmpty && prevReading == null) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('أدخل قراءة سابقة صحيحة')),
+      );
+      return;
+    }
+    if (prevReading != null && prevReading < 0) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('القراءة السابقة يجب ألا تكون سالبة')),
+      );
+      return;
+    }
 
     if (existing == null) {
       await StationDatabase.instance.addNozzle(
