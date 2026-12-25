@@ -95,12 +95,21 @@ class StationDatabase {
   StationDatabase._();
   static final StationDatabase instance = StationDatabase._();
 
-  Database? _db;
+  Future<Database>? _dbFuture;
 
   Future<Database> get database async {
-    if (_db != null) return _db!;
+    final future = _dbFuture ??= _openDatabase();
+    try {
+      return await future;
+    } catch (_) {
+      if (identical(_dbFuture, future)) _dbFuture = null;
+      rethrow;
+    }
+  }
+
+  Future<Database> _openDatabase() async {
     final dbPath = p.join(await getDatabasesPath(), 'fuel_station.db');
-    _db = await openDatabase(
+    return openDatabase(
       dbPath,
       version: 3,
       onConfigure: (db) async {
@@ -138,7 +147,6 @@ class StationDatabase {
         }
       },
     );
-    return _db!;
   }
 
   Future<void> _createTables(Database db) async {
@@ -451,7 +459,10 @@ class _MainShellScreenState extends State<MainShellScreen> {
     return Directionality(
       textDirection: TextDirection.rtl,
       child: Scaffold(
-        body: pages[_selectedIndex],
+        body: IndexedStack(
+          index: _selectedIndex,
+          children: pages,
+        ),
         bottomNavigationBar: NavigationBar(
           selectedIndex: _selectedIndex,
           onDestinationSelected: (idx) => setState(() => _selectedIndex = idx),
