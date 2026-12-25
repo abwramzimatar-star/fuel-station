@@ -636,8 +636,6 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
     return sum;
   }
 
-  double get _totalNetLiters => _fuelLiters('بنزين') + _fuelLiters('ديزل');
-
   double get _totalAmount {
     double sum = 0;
     for (final nozzle in _nozzles) {
