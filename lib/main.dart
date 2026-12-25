@@ -273,8 +273,13 @@ class StationDatabase {
     required double expenses,
     required double cashCollected,
   }) async {
-    if (creditSales < 0 || expenses < 0 || cashCollected < 0) {
-      throw ArgumentError('لا يجوز استخدام قيم سالبة في تسوية الوردية');
+    if (!creditSales.isFinite ||
+        !expenses.isFinite ||
+        !cashCollected.isFinite ||
+        creditSales < 0 ||
+        expenses < 0 ||
+        cashCollected < 0) {
+      throw ArgumentError('قيم تسوية الوردية يجب أن تكون أرقاماً صالحة وغير سالبة');
     }
 
     final db = await database;
@@ -286,15 +291,21 @@ class StationDatabase {
 
       for (final nozzle in nozzles) {
         final current = currentReadings[nozzle.id];
-        if (current == null || current < 0) {
+        if (current == null || !current.isFinite || current < 0) {
           throw ArgumentError('قراءة غير صالحة للمسدس ${nozzle.title}');
         }
         final returned = tankReturns[nozzle.id] ?? 0.0;
-        if (returned < 0) {
+        if (!returned.isFinite || returned < 0) {
           throw ArgumentError('المرتجع غير صالح للمسدس ${nozzle.title}');
         }
         final prev = nozzle.previousReading;
+        if (prev == null && returned > 0) {
+          throw ArgumentError('لا يمكن احتساب المرتجع قبل تسجيل قراءة سابقة للمسدس ${nozzle.title}');
+        }
         if (prev != null) {
+          if (!prev.isFinite || prev < 0) {
+            throw ArgumentError('القراءة السابقة غير صالحة للمسدس ${nozzle.title}');
+          }
           if (current < prev) {
             throw ArgumentError('القراءة الحالية أقل من السابقة للمسدس ${nozzle.title}');
           }
@@ -303,10 +314,19 @@ class StationDatabase {
           }
         }
         final netLiters = prev == null ? 0.0 : (current - prev - returned).clamp(0.0, double.infinity);
+        if (!nozzle.pricePerLiter.isFinite || nozzle.pricePerLiter <= 0) {
+          throw ArgumentError('سعر غير صالح للمسدس ${nozzle.title}');
+        }
         final amount = netLiters * nozzle.pricePerLiter;
+        if (!netLiters.isFinite || !amount.isFinite) {
+          throw ArgumentError('قيمة مبيعات غير صالحة للمسدس ${nozzle.title}');
+        }
 
         totalLiters += netLiters;
         totalAmount += amount;
+        if (!totalLiters.isFinite || !totalAmount.isFinite) {
+          throw ArgumentError('إجمالي الوردية خارج النطاق الصحيح');
+        }
 
         detailsToInsert.add({
           'nozzle_title': nozzle.title,
@@ -329,6 +349,9 @@ class StationDatabase {
 
       final expectedCash = (totalAmount - creditSales - expenses).clamp(0.0, double.infinity);
       final variance = cashCollected - expectedCash;
+      if (!expectedCash.isFinite || !variance.isFinite) {
+        throw ArgumentError('تسوية الوردية خارج النطاق الصحيح');
+      }
 
       final shiftId = await txn.insert('shift_closures', {
         'worker_name': workerName.trim().isEmpty ? 'عامل الوردية' : workerName.trim(),
@@ -631,23 +654,66 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
   double get _expectedCash => (_totalAmount - _creditSales - _expenses).clamp(0.0, double.infinity);
   double get _variance => _cashCollected - _expectedCash;
 
+  String? _amountError(TextEditingController controller) {
+    final text = controller.text.trim();
+    if (text.isEmpty) return null;
+    final value = double.tryParse(text);
+    if (value == null || !value.isFinite) return 'أدخل مبلغاً رقمياً صحيحاً';
+    if (value < 0) return 'المبلغ لا يمكن أن يكون سالباً';
+    return null;
+  }
+
+  String? _currentReadingError(NozzleRecord nozzle, String text) {
+    if (text.isEmpty) return null;
+    final current = double.tryParse(text);
+    if (current == null || !current.isFinite) return 'أدخل قراءة رقمية صحيحة';
+    if (current < 0) return 'القراءة لا يمكن أن تكون سالبة';
+    if (nozzle.previousReading != null && current < nozzle.previousReading!) {
+      return 'أقل من القراءة السابقة';
+    }
+    return null;
+  }
+
+  String? _tankReturnError(
+    NozzleRecord nozzle,
+    String currentText,
+    String returnText,
+  ) {
+    if (returnText.isEmpty) return null;
+    final returned = double.tryParse(returnText);
+    if (returned == null || !returned.isFinite) return 'أدخل كمية مرتجع صحيحة';
+    if (returned < 0) return 'المرتجع لا يمكن أن يكون سالباً';
+    if (returned == 0) return null;
+    final previous = nozzle.previousReading;
+    if (previous == null) return 'لا يمكن احتساب المرتجع دون قراءة سابقة';
+    final current = double.tryParse(currentText);
+    if (current == null) return 'أدخل القراءة الحالية أولاً';
+    if (current < previous) return 'صحح القراءة الحالية أولاً';
+    if (returned > current - previous) return 'أكبر من فرق القراءتين';
+    return null;
+  }
+
   bool get _canCloseShift {
     if (_nozzles.isEmpty || _saving) return false;
-    if (_creditSales < 0 || _expenses < 0 || _cashCollected < 0) return false;
+    if (_amountError(_creditController) != null ||
+        _amountError(_expensesController) != null ||
+        _amountError(_cashController) != null) {
+      return false;
+    }
+    if (!_totalAmount.isFinite || !_expectedCash.isFinite || !_variance.isFinite) {
+      return false;
+    }
 
     for (final nozzle in _nozzles) {
       final currentText = _currentControllers[nozzle.id]?.text.trim() ?? '';
       final currentVal = double.tryParse(currentText);
-      if (currentVal == null || currentVal < 0) return false;
+      if (currentVal == null || !currentVal.isFinite || currentVal < 0) return false;
+      if (_currentReadingError(nozzle, currentText) != null) return false;
 
       final returnText = _returnControllers[nozzle.id]?.text.trim() ?? '';
       final returnVal = returnText.isEmpty ? 0.0 : double.tryParse(returnText);
       if (returnVal == null || returnVal < 0) return false;
-
-      if (nozzle.previousReading != null) {
-        if (currentVal < nozzle.previousReading!) return false;
-        if (returnVal > (currentVal - nozzle.previousReading!)) return false;
-      }
+      if (_tankReturnError(nozzle, currentText, returnText) != null) return false;
     }
     return true;
   }
@@ -684,6 +750,13 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                 color: _variance < 0 ? Colors.red : Colors.green.shade800,
               ),
             ),
+            if (!_totalAmount.isFinite ||
+                !_expectedCash.isFinite ||
+                !_variance.isFinite)
+              const Text(
+                'القيم تتجاوز نطاق الحساب الصحيح',
+                style: TextStyle(color: Colors.red),
+              ),
           ],
         ),
         actions: [
@@ -791,8 +864,12 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                         final returnCtrl = _returnControllers[nozzle.id]!;
                         final curVal = double.tryParse(currentCtrl.text.trim());
                         final retVal = double.tryParse(returnCtrl.text.trim()) ?? 0.0;
-                        final isInvalidReading =
-                            curVal != null && nozzle.previousReading != null && curVal < nozzle.previousReading!;
+                        final currentError = _currentReadingError(nozzle, currentCtrl.text.trim());
+                        final returnError = _tankReturnError(
+                          nozzle,
+                          currentCtrl.text.trim(),
+                          returnCtrl.text.trim(),
+                        );
 
                         return Card(
                           margin: const EdgeInsets.only(bottom: 10),
@@ -840,7 +917,7 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                                           labelText: 'القراءة الحالية',
                                           border: const OutlineInputBorder(),
                                           isDense: true,
-                                          errorText: isInvalidReading ? 'أقل من السابقة' : null,
+                                          errorText: currentError,
                                         ),
                                         onChanged: (_) => setState(() {}),
                                       ),
@@ -850,17 +927,21 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                                       child: TextField(
                                         controller: returnCtrl,
                                         keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                                        decoration: const InputDecoration(
+                                        decoration: InputDecoration(
                                           labelText: 'مرتجع للخزان',
-                                          border: OutlineInputBorder(),
+                                          border: const OutlineInputBorder(),
                                           isDense: true,
+                                          errorText: returnError,
                                         ),
                                         onChanged: (_) => setState(() {}),
                                       ),
                                     ),
                                   ],
                                 ),
-                                if (curVal != null && nozzle.previousReading != null && !isInvalidReading) ...[
+                                if (curVal != null &&
+                                    nozzle.previousReading != null &&
+                                    currentError == null &&
+                                    returnError == null) ...[
                                   const SizedBox(height: 6),
                                   Text(
                                     'الصافي: ${((curVal - nozzle.previousReading! - retVal).clamp(0.0, double.infinity)).toStringAsFixed(2)} لتر',
@@ -890,10 +971,11 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                                     child: TextField(
                                       controller: _creditController,
                                       keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                                      decoration: const InputDecoration(
+                                      decoration: InputDecoration(
                                         labelText: 'مبيعات آجلة',
-                                        border: OutlineInputBorder(),
+                                        border: const OutlineInputBorder(),
                                         isDense: true,
+                                        errorText: _amountError(_creditController),
                                       ),
                                       onChanged: (_) => setState(() {}),
                                     ),
@@ -903,10 +985,11 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                                     child: TextField(
                                       controller: _expensesController,
                                       keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                                      decoration: const InputDecoration(
+                                      decoration: InputDecoration(
                                         labelText: 'المصروفات',
-                                        border: OutlineInputBorder(),
+                                        border: const OutlineInputBorder(),
                                         isDense: true,
+                                        errorText: _amountError(_expensesController),
                                       ),
                                       onChanged: (_) => setState(() {}),
                                     ),
@@ -917,10 +1000,11 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                               TextField(
                                 controller: _cashController,
                                 keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                                decoration: const InputDecoration(
+                                decoration: InputDecoration(
                                   labelText: 'النقد المحصل',
-                                  border: OutlineInputBorder(),
+                                  border: const OutlineInputBorder(),
                                   isDense: true,
+                                  errorText: _amountError(_cashController),
                                 ),
                                 onChanged: (_) => setState(() {}),
                               ),
@@ -1437,7 +1521,7 @@ class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
       );
       return;
     }
-    if (price == null || price <= 0) {
+    if (price == null || !price.isFinite || price <= 0) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('أدخل سعر لتر صحيحاً')),
@@ -1454,7 +1538,7 @@ class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
       );
       return;
     }
-    if (prevReading != null && prevReading < 0) {
+    if (prevReading != null && (!prevReading.isFinite || prevReading < 0)) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('القراءة السابقة يجب ألا تكون سالبة')),
