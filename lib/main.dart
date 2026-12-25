@@ -1039,9 +1039,21 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
   }
 
   Future<void> _openDetails(ShiftSummary shift) async {
-    final details = await StationDatabase.instance.getShiftDetails(shift.id);
+    late final List<ShiftNozzleDetail> details;
+    try {
+      details = await StationDatabase.instance.getShiftDetails(shift.id);
+    } catch (error) {
+      debugPrint('Failed to load shift details: $error');
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('تعذر تحميل تفاصيل الوردية')),
+      );
+      return;
+    }
     if (!mounted) return;
 
+    final expectedCash = (shift.totalAmount - shift.creditSales - shift.expenses)
+        .clamp(0.0, double.infinity);
     final reportText = StringBuffer()
       ..writeln('تقرير وردية #${shift.id}')
       ..writeln('العامل: ${shift.workerName}')
@@ -1051,6 +1063,7 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
       ..writeln('إجمالي المبيعات: ${shift.totalAmount.toStringAsFixed(2)}')
       ..writeln('مبيعات آجلة: ${shift.creditSales.toStringAsFixed(2)}')
       ..writeln('المصروفات: ${shift.expenses.toStringAsFixed(2)}')
+      ..writeln('المتوقع تحصيله: ${expectedCash.toStringAsFixed(2)}')
       ..writeln('النقد المحصل: ${shift.cashCollected.toStringAsFixed(2)}')
       ..writeln('العجز/الزيادة: ${shift.variance >= 0 ? '+' : ''}${shift.variance.toStringAsFixed(2)}')
       ..writeln('--- التفاصيل ---');
@@ -1058,7 +1071,8 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
     for (final d in details) {
       reportText.writeln(
         '${d.nozzleTitle} (${d.fuelType}): سابقة=${d.previousReading?.toString() ?? 'غير مسجلة'}, '
-        'حالية=${d.currentReading}, مرتجع=${d.tankReturn}, صافي=${d.netLiters.toStringAsFixed(2)}',
+        'حالية=${d.currentReading}, مرتجع=${d.tankReturn}, صافي=${d.netLiters.toStringAsFixed(2)}, '
+        'السعر=${d.pricePerLiter.toStringAsFixed(2)}, المبلغ=${d.amount.toStringAsFixed(2)}',
       );
     }
 
@@ -1089,16 +1103,75 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
                 ],
               ),
               const SizedBox(height: 8),
-              ...details.map(
-                (d) => ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text('${d.nozzleTitle} (${d.fuelType})'),
-                  subtitle: Text(
-                    'السابقة: ${d.previousReading?.toString() ?? 'غير مسجلة'} | الحالية: ${d.currentReading} | مرتجع: ${d.tankReturn}',
-                  ),
-                  trailing: Text('${d.netLiters.toStringAsFixed(1)} لتر'),
+              Card(
+                child: Column(
+                  children: [
+                    ListTile(
+                      dense: true,
+                      title: const Text('إجمالي اللترات'),
+                      trailing: Text('${shift.totalLiters.toStringAsFixed(2)} لتر'),
+                    ),
+                    ListTile(
+                      dense: true,
+                      title: const Text('إجمالي المبيعات'),
+                      trailing: Text(shift.totalAmount.toStringAsFixed(2)),
+                    ),
+                    ListTile(
+                      dense: true,
+                      title: const Text('مبيعات آجلة'),
+                      trailing: Text(shift.creditSales.toStringAsFixed(2)),
+                    ),
+                    ListTile(
+                      dense: true,
+                      title: const Text('المصروفات'),
+                      trailing: Text(shift.expenses.toStringAsFixed(2)),
+                    ),
+                    ListTile(
+                      dense: true,
+                      title: const Text('المتوقع تحصيله'),
+                      trailing: Text(expectedCash.toStringAsFixed(2)),
+                    ),
+                    ListTile(
+                      dense: true,
+                      title: const Text('النقد المحصل'),
+                      trailing: Text(shift.cashCollected.toStringAsFixed(2)),
+                    ),
+                    ListTile(
+                      dense: true,
+                      title: const Text('العجز / الزيادة'),
+                      trailing: Text(
+                        '${shift.variance >= 0 ? '+' : ''}${shift.variance.toStringAsFixed(2)}',
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          color: shift.variance < 0 ? Colors.red : Colors.green.shade800,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
+              const SizedBox(height: 8),
+              if (details.isEmpty)
+                const ListTile(title: Text('لا توجد تفاصيل مسدسات لهذه الوردية'))
+              else
+                ...details.map(
+                  (d) => ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: Text('${d.nozzleTitle} (${d.fuelType})'),
+                    subtitle: Text(
+                      'السابقة: ${d.previousReading?.toString() ?? 'غير مسجلة'} | الحالية: ${d.currentReading} | '
+                      'مرتجع: ${d.tankReturn} | السعر: ${d.pricePerLiter.toStringAsFixed(2)}',
+                    ),
+                    trailing: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.end,
+                      children: [
+                        Text('${d.netLiters.toStringAsFixed(1)} لتر'),
+                        Text(d.amount.toStringAsFixed(2)),
+                      ],
+                    ),
+                  ),
+                ),
             ],
           ),
         ),
