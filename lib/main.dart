@@ -434,25 +434,30 @@ class MainShellScreen extends StatefulWidget {
 
 class _MainShellScreenState extends State<MainShellScreen> {
   int _selectedIndex = 0;
-  int _refreshTick = 0;
+  final _openShiftKey = GlobalKey<_OpenShiftTabState>();
+  final _historyKey = GlobalKey<_ShiftsHistoryTabState>();
 
-  void _notifyDataChanged() {
-    setState(() => _refreshTick++);
+  void _notifyShiftClosed() {
+    _historyKey.currentState?._reload();
+    _openShiftKey.currentState?.startNextShift();
+  }
+
+  void _notifyNozzlesUpdated() {
+    _openShiftKey.currentState?.reloadNozzles();
   }
 
   @override
   Widget build(BuildContext context) {
     final pages = [
       OpenShiftTab(
-        key: ValueKey('shift_$_refreshTick'),
-        onShiftClosed: _notifyDataChanged,
+        key: _openShiftKey,
+        onShiftClosed: _notifyShiftClosed,
       ),
       ShiftsHistoryTab(
-        key: ValueKey('history_$_refreshTick'),
+        key: _historyKey,
       ),
       NozzlesManagerTab(
-        key: ValueKey('nozzles_$_refreshTick'),
-        onNozzlesUpdated: _notifyDataChanged,
+        onNozzlesUpdated: _notifyNozzlesUpdated,
       ),
     ];
 
@@ -497,19 +502,23 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
   bool _loading = true;
   bool _saving = false;
   String? _loadError;
-  late final String _shiftStartedAt;
+  late String _shiftStartedAt;
 
   @override
   void initState() {
     super.initState();
+    _setShiftStartedAt();
+    _loadNozzles();
+  }
+
+  void _setShiftStartedAt() {
     final now = DateTime.now();
     _shiftStartedAt =
         '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')} '
         '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
-    _loadNozzles();
   }
 
-  Future<void> _loadNozzles() async {
+  Future<void> _loadNozzles({bool preserveReadings = true}) async {
     setState(() {
       _loading = true;
       _loadError = null;
@@ -517,6 +526,16 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
     try {
       final nozzles = await StationDatabase.instance.getNozzles(onlyActive: true);
       if (!mounted) return;
+      final currentReadings = preserveReadings
+          ? {
+              for (final entry in _currentControllers.entries) entry.key: entry.value.text,
+            }
+          : <int, String>{};
+      final tankReturns = preserveReadings
+          ? {
+              for (final entry in _returnControllers.entries) entry.key: entry.value.text,
+            }
+          : <int, String>{};
 
       for (final c in _currentControllers.values) {
         c.dispose();
@@ -528,8 +547,12 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
       _returnControllers.clear();
 
       for (final nozzle in nozzles) {
-        _currentControllers[nozzle.id] = TextEditingController();
-        _returnControllers[nozzle.id] = TextEditingController();
+        _currentControllers[nozzle.id] = TextEditingController(
+          text: currentReadings[nozzle.id] ?? '',
+        );
+        _returnControllers[nozzle.id] = TextEditingController(
+          text: tankReturns[nozzle.id] ?? '',
+        );
       }
 
       setState(() {
@@ -544,6 +567,19 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
         _loadError = 'تعذر تحميل المسدسات. تحقق من قاعدة البيانات وحاول مجدداً.';
       });
     }
+  }
+
+  void reloadNozzles() {
+    _loadNozzles();
+  }
+
+  void startNextShift() {
+    _setShiftStartedAt();
+    _workerController.text = 'عامل الوردية';
+    _creditController.clear();
+    _expensesController.clear();
+    _cashController.clear();
+    _loadNozzles(preserveReadings: false);
   }
 
   @override
