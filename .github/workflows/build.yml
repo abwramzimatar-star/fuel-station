@@ -15,7 +15,7 @@ jobs:
       - name: Build release APK
         run: |
           flutter create --platforms=android --org com.fuelstation --project-name fuel_station app
-          cp main.dart app/lib/main.dart
+          cp -f lib/main.dart app/lib/main.dart
           cd app
           flutter pub add sqflite path
           flutter build apk --release
