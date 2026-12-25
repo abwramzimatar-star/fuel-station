@@ -93,6 +93,28 @@ class ShiftNozzleDetail {
   });
 }
 
+class StockMovement {
+  final String fuelType;
+  final String movementType;
+  final double liters;
+  final double unitCost;
+  final double amount;
+  final String createdAt;
+  final String? supplier;
+  final String? invoiceNumber;
+
+  const StockMovement({
+    required this.fuelType,
+    required this.movementType,
+    required this.liters,
+    required this.unitCost,
+    required this.amount,
+    required this.createdAt,
+    this.supplier,
+    this.invoiceNumber,
+  });
+}
+
 class StationDatabase {
   StationDatabase._();
   static final StationDatabase instance = StationDatabase._();
@@ -113,12 +135,13 @@ class StationDatabase {
     final dbPath = p.join(await getDatabasesPath(), 'fuel_station.db');
     return openDatabase(
       dbPath,
-      version: 3,
+      version: 4,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
       onCreate: (db, version) async {
         await _createTables(db);
+        await _createInventoryTables(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -147,7 +170,44 @@ class StationDatabase {
         if (oldVersion < 3) {
           await db.execute('ALTER TABLE shift_closures ADD COLUMN credit_sales REAL NOT NULL DEFAULT 0');
         }
+        if (oldVersion < 4) {
+          await _createInventoryTables(db);
+        }
       },
+    );
+  }
+
+  Future<void> _createInventoryTables(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS fuel_purchases (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        supplier TEXT NOT NULL,
+        invoice_number TEXT NOT NULL DEFAULT '',
+        fuel_type TEXT NOT NULL,
+        liters REAL NOT NULL CHECK (liters > 0),
+        unit_cost REAL NOT NULL CHECK (unit_cost >= 0),
+        total_cost REAL NOT NULL CHECK (total_cost >= 0),
+        created_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS inventory_movements (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        fuel_type TEXT NOT NULL,
+        movement_type TEXT NOT NULL CHECK (movement_type IN ('opening', 'purchase', 'sale')),
+        liters REAL NOT NULL,
+        unit_cost REAL NOT NULL DEFAULT 0,
+        amount REAL NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        purchase_id INTEGER,
+        shift_id INTEGER,
+        FOREIGN KEY (purchase_id) REFERENCES fuel_purchases (id) ON DELETE RESTRICT,
+        FOREIGN KEY (shift_id) REFERENCES shift_closures (id) ON DELETE CASCADE,
+        UNIQUE (shift_id, fuel_type, movement_type)
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_inventory_movements_fuel_type ON inventory_movements (fuel_type)',
     );
   }
 
@@ -204,6 +264,115 @@ class StationDatabase {
     for (final nozzle in initialNozzles) {
       await db.insert('nozzles', nozzle);
     }
+  }
+
+  Future<Map<String, double>> getFuelStockBalances() async {
+    final db = await database;
+    final rows = await db.rawQuery('''
+      SELECT fuel_type, SUM(liters) AS balance
+      FROM inventory_movements
+      GROUP BY fuel_type
+    ''');
+    return {
+      for (final row in rows)
+        row['fuel_type'] as String:
+            ((row['balance'] as num?) ?? 0).toDouble(),
+    };
+  }
+
+  Future<List<StockMovement>> getRecentInventoryMovements() async {
+    final db = await database;
+    final rows = await db.rawQuery('''
+      SELECT m.fuel_type, m.movement_type, m.liters, m.unit_cost, m.amount,
+             m.created_at, p.supplier, p.invoice_number
+      FROM inventory_movements m
+      LEFT JOIN fuel_purchases p ON p.id = m.purchase_id
+      ORDER BY m.id DESC
+      LIMIT 50
+    ''');
+    return rows.map((row) {
+      return StockMovement(
+        fuelType: row['fuel_type'] as String,
+        movementType: row['movement_type'] as String,
+        liters: (row['liters'] as num).toDouble(),
+        unitCost: (row['unit_cost'] as num).toDouble(),
+        amount: (row['amount'] as num).toDouble(),
+        createdAt: row['created_at'] as String,
+        supplier: row['supplier'] as String?,
+        invoiceNumber: row['invoice_number'] as String?,
+      );
+    }).toList();
+  }
+
+  Future<void> addFuelPurchase({
+    required String supplier,
+    required String invoiceNumber,
+    required String fuelType,
+    required double liters,
+    required double unitCost,
+  }) async {
+    if (supplier.trim().isEmpty || fuelType.trim().isEmpty) {
+      throw ArgumentError('يجب إدخال المورد ونوع الوقود');
+    }
+    final totalCost = liters * unitCost;
+    if (!liters.isFinite ||
+        liters <= 0 ||
+        !unitCost.isFinite ||
+        unitCost < 0 ||
+        !totalCost.isFinite) {
+      throw ArgumentError('كمية الشراء أو سعر اللتر غير صالح');
+    }
+
+    final db = await database;
+    await db.transaction((txn) async {
+      final createdAt = DateTime.now().toIso8601String();
+      final purchaseId = await txn.insert('fuel_purchases', {
+        'supplier': supplier.trim(),
+        'invoice_number': invoiceNumber.trim(),
+        'fuel_type': fuelType.trim(),
+        'liters': liters,
+        'unit_cost': unitCost,
+        'total_cost': totalCost,
+        'created_at': createdAt,
+      });
+      await txn.insert('inventory_movements', {
+        'fuel_type': fuelType.trim(),
+        'movement_type': 'purchase',
+        'liters': liters,
+        'unit_cost': unitCost,
+        'amount': totalCost,
+        'created_at': createdAt,
+        'purchase_id': purchaseId,
+      });
+    });
+  }
+
+  Future<void> recordOpeningStock({
+    required String fuelType,
+    required double liters,
+  }) async {
+    if (fuelType.trim().isEmpty || !liters.isFinite || liters <= 0) {
+      throw ArgumentError('نوع الوقود والرصيد الافتتاحي غير صالحين');
+    }
+    final db = await database;
+    await db.transaction((txn) async {
+      final existing = await txn.query(
+        'inventory_movements',
+        columns: ['id'],
+        where: 'fuel_type = ?',
+        whereArgs: [fuelType.trim()],
+        limit: 1,
+      );
+      if (existing.isNotEmpty) {
+        throw StateError('تم تسجيل حركة لهذا النوع من الوقود مسبقاً');
+      }
+      await txn.insert('inventory_movements', {
+        'fuel_type': fuelType.trim(),
+        'movement_type': 'opening',
+        'liters': liters,
+        'created_at': DateTime.now().toIso8601String(),
+      });
+    });
   }
 
   Future<List<NozzleRecord>> getNozzles({bool onlyActive = false}) async {
@@ -290,6 +459,7 @@ class StationDatabase {
 
     await db.transaction((txn) async {
       final detailsToInsert = <Map<String, Object?>>[];
+      final salesByFuelType = <String, List<double>>{};
 
       for (final nozzle in nozzles) {
         final current = currentReadings[nozzle.id];
@@ -326,6 +496,12 @@ class StationDatabase {
 
         totalLiters += netLiters;
         totalAmount += amount;
+        final fuelTotals = salesByFuelType.putIfAbsent(
+          nozzle.fuelType,
+          () => [0, 0],
+        );
+        fuelTotals[0] += netLiters;
+        fuelTotals[1] += amount;
         if (!totalLiters.isFinite || !totalAmount.isFinite) {
           throw ArgumentError('إجمالي الوردية خارج النطاق الصحيح');
         }
@@ -366,6 +542,21 @@ class StationDatabase {
         'cash_collected': cashCollected,
         'variance': variance,
       });
+
+      for (final entry in salesByFuelType.entries) {
+        final liters = entry.value[0];
+        final amount = entry.value[1];
+        if (liters == 0) continue;
+        await txn.insert('inventory_movements', {
+          'fuel_type': entry.key,
+          'movement_type': 'sale',
+          'liters': -liters,
+          'unit_cost': amount / liters,
+          'amount': amount,
+          'created_at': DateTime.now().toIso8601String(),
+          'shift_id': shiftId,
+        });
+      }
 
       for (final d in detailsToInsert) {
         await txn.insert('shift_nozzle_details', {
@@ -461,14 +652,17 @@ class _MainShellScreenState extends State<MainShellScreen> {
   int _selectedIndex = 0;
   final _openShiftKey = GlobalKey<_OpenShiftTabState>();
   final _historyKey = GlobalKey<_ShiftsHistoryTabState>();
+  final _inventoryKey = GlobalKey<_InventoryTabState>();
 
   void _notifyShiftClosed() {
     _historyKey.currentState?._reload();
+    _inventoryKey.currentState?._loadInventory();
     _openShiftKey.currentState?.startNextShift();
   }
 
   void _notifyNozzlesUpdated() {
     _openShiftKey.currentState?.reloadNozzles();
+    _inventoryKey.currentState?._loadInventory();
   }
 
   @override
@@ -484,6 +678,7 @@ class _MainShellScreenState extends State<MainShellScreen> {
       NozzlesManagerTab(
         onNozzlesUpdated: _notifyNozzlesUpdated,
       ),
+      InventoryTab(key: _inventoryKey),
     ];
 
     return Directionality(
@@ -500,6 +695,7 @@ class _MainShellScreenState extends State<MainShellScreen> {
             NavigationDestination(icon: Icon(Icons.local_gas_station), label: 'الوردية'),
             NavigationDestination(icon: Icon(Icons.history), label: 'السجل'),
             NavigationDestination(icon: Icon(Icons.tune), label: 'المسدسات'),
+            NavigationDestination(icon: Icon(Icons.inventory_2_outlined), label: 'المخزون'),
           ],
         ),
       ),
@@ -1436,6 +1632,339 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
           );
         },
       ),
+    );
+  }
+}
+
+class InventoryTab extends StatefulWidget {
+  const InventoryTab({super.key});
+
+  @override
+  State<InventoryTab> createState() => _InventoryTabState();
+}
+
+class _InventoryTabState extends State<InventoryTab> {
+  List<String> _fuelTypes = [];
+  Map<String, double> _balances = {};
+  List<StockMovement> _movements = [];
+  bool _loading = true;
+  String? _loadError;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadInventory();
+  }
+
+  Future<void> _loadInventory() async {
+    setState(() {
+      _loading = true;
+      _loadError = null;
+    });
+    try {
+      final nozzles = await StationDatabase.instance.getNozzles();
+      final balances = await StationDatabase.instance.getFuelStockBalances();
+      final movements = await StationDatabase.instance.getRecentInventoryMovements();
+      if (!mounted) return;
+      setState(() {
+        _fuelTypes = {
+          ...nozzles.map((nozzle) => nozzle.fuelType),
+          ...balances.keys,
+        }.toList()
+          ..sort();
+        _balances = balances;
+        _movements = movements;
+        _loading = false;
+      });
+    } catch (error) {
+      debugPrint('Failed to load fuel inventory: $error');
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _loadError = 'تعذر تحميل المخزون. تحقق من قاعدة البيانات وحاول مجدداً.';
+      });
+    }
+  }
+
+  Future<void> _showMovementDialog({required bool openingStock}) async {
+    if (_fuelTypes.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('أضف مسدساً ونوع وقود أولاً')),
+      );
+      return;
+    }
+
+    final formKey = GlobalKey<FormState>();
+    final supplierController = TextEditingController();
+    final invoiceController = TextEditingController();
+    final litersController = TextEditingController();
+    final costController = TextEditingController();
+    var selectedFuel = _fuelTypes.first;
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: Text(openingStock ? 'تسجيل الرصيد الافتتاحي' : 'تسجيل شراء وقود'),
+            content: Form(
+              key: formKey,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    DropdownButtonFormField<String>(
+                      value: selectedFuel,
+                      decoration: const InputDecoration(labelText: 'نوع الوقود'),
+                      items: _fuelTypes
+                          .map((fuel) => DropdownMenuItem(value: fuel, child: Text(fuel)))
+                          .toList(),
+                      onChanged: (value) {
+                        if (value != null) {
+                          setDialogState(() => selectedFuel = value);
+                        }
+                      },
+                    ),
+                    if (!openingStock) ...[
+                      TextFormField(
+                        controller: supplierController,
+                        decoration: const InputDecoration(labelText: 'المورد'),
+                        validator: (value) =>
+                            value == null || value.trim().isEmpty ? 'أدخل اسم المورد' : null,
+                      ),
+                      TextFormField(
+                        controller: invoiceController,
+                        decoration: const InputDecoration(labelText: 'رقم الفاتورة (اختياري)'),
+                      ),
+                    ],
+                    TextFormField(
+                      controller: litersController,
+                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                      decoration: const InputDecoration(labelText: 'الكمية باللتر'),
+                      validator: (value) {
+                        final amount = double.tryParse(value?.trim() ?? '');
+                        if (amount == null || !amount.isFinite || amount <= 0) {
+                          return 'أدخل كمية موجبة وصحيحة';
+                        }
+                        return null;
+                      },
+                    ),
+                    if (!openingStock)
+                      TextFormField(
+                        controller: costController,
+                        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                        decoration: const InputDecoration(labelText: 'تكلفة اللتر'),
+                        validator: (value) {
+                          final cost = double.tryParse(value?.trim() ?? '');
+                          if (cost == null || !cost.isFinite || cost < 0) {
+                            return 'أدخل تكلفة صحيحة غير سالبة';
+                          }
+                          final liters = double.tryParse(litersController.text.trim());
+                          if (liters != null && !(liters * cost).isFinite) {
+                            return 'إجمالي الفاتورة خارج النطاق الصحيح';
+                          }
+                          return null;
+                        },
+                      ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, false),
+                child: const Text('إلغاء'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  if (formKey.currentState!.validate()) {
+                    Navigator.pop(dialogContext, true);
+                  }
+                },
+                child: const Text('حفظ'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (confirmed != true) return;
+
+      final liters = double.parse(litersController.text.trim());
+      if (openingStock) {
+        await StationDatabase.instance.recordOpeningStock(
+          fuelType: selectedFuel,
+          liters: liters,
+        );
+      } else {
+        await StationDatabase.instance.addFuelPurchase(
+          supplier: supplierController.text,
+          invoiceNumber: invoiceController.text,
+          fuelType: selectedFuel,
+          liters: liters,
+          unitCost: double.parse(costController.text.trim()),
+        );
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            openingStock ? 'تم تسجيل الرصيد الافتتاحي' : 'تم تسجيل شراء الوقود',
+          ),
+        ),
+      );
+      await _loadInventory();
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('تعذر حفظ الحركة: $error')),
+      );
+    } finally {
+      supplierController.dispose();
+      invoiceController.dispose();
+      litersController.dispose();
+      costController.dispose();
+    }
+  }
+
+  String _movementTitle(StockMovement movement) {
+    switch (movement.movementType) {
+      case 'opening':
+        return 'رصيد افتتاحي';
+      case 'purchase':
+        return 'شراء من ${movement.supplier ?? 'مورد'}';
+      case 'sale':
+        return 'مبيعات وردية';
+      default:
+        return movement.movementType;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('المخزون والمشتريات'),
+        actions: [
+          IconButton(
+            onPressed: _loadInventory,
+            tooltip: 'تحديث',
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : _loadError != null
+              ? Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(_loadError!),
+                      const SizedBox(height: 8),
+                      FilledButton.icon(
+                        onPressed: _loadInventory,
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('إعادة المحاولة'),
+                      ),
+                    ],
+                  ),
+                )
+              : RefreshIndicator(
+                  onRefresh: _loadInventory,
+                  child: ListView(
+                    padding: const EdgeInsets.all(16),
+                    children: [
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          FilledButton.icon(
+                            onPressed: () => _showMovementDialog(openingStock: false),
+                            icon: const Icon(Icons.add_shopping_cart),
+                            label: const Text('تسجيل مشتريات'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: () => _showMovementDialog(openingStock: true),
+                            icon: const Icon(Icons.playlist_add),
+                            label: const Text('رصيد افتتاحي'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      Text('أرصدة الوقود', style: Theme.of(context).textTheme.titleLarge),
+                      const SizedBox(height: 8),
+                      if (_fuelTypes.isEmpty)
+                        const Card(
+                          child: Padding(
+                            padding: EdgeInsets.all(16),
+                            child: Text('أضف مسدسات وأنواع الوقود من تبويب المسدسات.'),
+                          ),
+                        ),
+                      ..._fuelTypes.map((fuel) {
+                        final balance = _balances[fuel] ?? 0;
+                        return Card(
+                          child: ListTile(
+                            leading: Icon(
+                              balance < 0 ? Icons.warning_amber_rounded : Icons.local_gas_station,
+                              color: balance < 0 ? Colors.red : null,
+                            ),
+                            title: Text(fuel),
+                            subtitle: balance < 0 ? const Text('الرصيد سالب؛ راجع التوريدات والبيع') : null,
+                            trailing: Text(
+                              '${balance.toStringAsFixed(2)} لتر',
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                color: balance < 0 ? Colors.red : null,
+                              ),
+                            ),
+                          ),
+                        );
+                      }),
+                      const SizedBox(height: 16),
+                      Text('آخر حركات المخزون', style: Theme.of(context).textTheme.titleLarge),
+                      const SizedBox(height: 8),
+                      if (_movements.isEmpty)
+                        const Card(
+                          child: Padding(
+                            padding: EdgeInsets.all(16),
+                            child: Text('لا توجد حركات مخزون بعد.'),
+                          ),
+                        ),
+                      ..._movements.map((movement) {
+                        final isSale = movement.movementType == 'sale';
+                        final signedLiters = movement.liters;
+                        return Card(
+                          child: ListTile(
+                            leading: Icon(
+                              isSale ? Icons.point_of_sale : Icons.inventory_2_outlined,
+                              color: isSale ? Colors.orange.shade800 : Colors.green.shade700,
+                            ),
+                            title: Text('${_movementTitle(movement)} - ${movement.fuelType}'),
+                            subtitle: Text(
+                              '${DateTime.tryParse(movement.createdAt)?.toLocal() ?? movement.createdAt}'
+                              '${movement.invoiceNumber?.isNotEmpty == true ? '\nفاتورة: ${movement.invoiceNumber}' : ''}',
+                            ),
+                            isThreeLine: movement.invoiceNumber?.isNotEmpty == true,
+                            trailing: Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: [
+                                Text(
+                                  '${signedLiters > 0 ? '+' : ''}${signedLiters.toStringAsFixed(2)} لتر',
+                                  style: const TextStyle(fontWeight: FontWeight.bold),
+                                ),
+                                if (movement.amount > 0)
+                                  Text(
+                                    '${movement.amount.toStringAsFixed(2)}',
+                                    style: Theme.of(context).textTheme.bodySmall,
+                                  ),
+                              ],
+                            ),
+                          ),
+                        );
+                      }),
+                    ],
+                  ),
+                ),
     );
   }
 }
