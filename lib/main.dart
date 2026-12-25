@@ -19,7 +19,7 @@ class FuelShiftApp extends StatelessWidget {
         useMaterial3: true,
         colorSchemeSeed: const Color(0xFF0F172A),
       ),
-      home: const OpenShiftScreen(),
+      home: const MainShellScreen(),
     );
   }
 }
@@ -30,6 +30,7 @@ class NozzleRecord {
   final String fuelType;
   final double pricePerLiter;
   final double? previousReading;
+  final bool isActive;
 
   const NozzleRecord({
     required this.id,
@@ -37,17 +38,54 @@ class NozzleRecord {
     required this.fuelType,
     required this.pricePerLiter,
     this.previousReading,
+    this.isActive = true,
   });
+}
 
-  NozzleRecord copyWith({double? previousReading}) {
-    return NozzleRecord(
-      id: id,
-      title: title,
-      fuelType: fuelType,
-      pricePerLiter: pricePerLiter,
-      previousReading: previousReading,
-    );
-  }
+class ShiftSummary {
+  final int id;
+  final String workerName;
+  final String openedAt;
+  final String closedAt;
+  final double totalLiters;
+  final double totalAmount;
+  final double expenses;
+  final double cashCollected;
+  final double variance;
+
+  const ShiftSummary({
+    required this.id,
+    required this.workerName,
+    required this.openedAt,
+    required this.closedAt,
+    required this.totalLiters,
+    required this.totalAmount,
+    required this.expenses,
+    required this.cashCollected,
+    required this.variance,
+  });
+}
+
+class ShiftNozzleDetail {
+  final String nozzleTitle;
+  final String fuelType;
+  final double pricePerLiter;
+  final double? previousReading;
+  final double currentReading;
+  final double tankReturn;
+  final double netLiters;
+  final double amount;
+
+  const ShiftNozzleDetail({
+    required this.nozzleTitle,
+    required this.fuelType,
+    required this.pricePerLiter,
+    required this.previousReading,
+    required this.currentReading,
+    required this.tankReturn,
+    required this.netLiters,
+    required this.amount,
+  });
 }
 
 class StationDatabase {
@@ -61,46 +99,100 @@ class StationDatabase {
     final dbPath = p.join(await getDatabasesPath(), 'fuel_station.db');
     _db = await openDatabase(
       dbPath,
-      version: 1,
+      version: 2,
       onCreate: (db, version) async {
-        await db.execute('''
-          CREATE TABLE nozzles (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT NOT NULL,
-            fuel_type TEXT NOT NULL,
-            price_per_liter REAL NOT NULL,
-            previous_reading REAL
-          )
-        ''');
-
-        await db.execute('''
-          CREATE TABLE shift_closures (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            closed_at TEXT NOT NULL,
-            total_liters REAL NOT NULL,
-            total_amount REAL NOT NULL
-          )
-        ''');
-
-        // تعريف المسدسات فقط بدون أي قراءات ابتدائية وهمية
-        final initialNozzles = [
-          {'title': 'مضخة 1 - مسدس 1', 'fuel_type': 'بنزين', 'price_per_liter': 2.50, 'previous_reading': null},
-          {'title': 'مضخة 1 - مسدس 2', 'fuel_type': 'بنزين', 'price_per_liter': 2.50, 'previous_reading': null},
-          {'title': 'مضخة 2 - مسدس 1', 'fuel_type': 'ديزل', 'price_per_liter': 2.10, 'previous_reading': null},
-          {'title': 'مضخة 2 - مسدس 2', 'fuel_type': 'ديزل', 'price_per_liter': 2.10, 'previous_reading': null},
-        ];
-
-        for (final nozzle in initialNozzles) {
-          await db.insert('nozzles', nozzle);
+        await _createTables(db);
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          await db.execute('ALTER TABLE nozzles ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1');
+          await db.execute('ALTER TABLE shift_closures ADD COLUMN worker_name TEXT NOT NULL DEFAULT "عامل الوردية"');
+          await db.execute('ALTER TABLE shift_closures ADD COLUMN opened_at TEXT NOT NULL DEFAULT ""');
+          await db.execute('ALTER TABLE shift_closures ADD COLUMN expenses REAL NOT NULL DEFAULT 0');
+          await db.execute('ALTER TABLE shift_closures ADD COLUMN cash_collected REAL NOT NULL DEFAULT 0');
+          await db.execute('ALTER TABLE shift_closures ADD COLUMN variance REAL NOT NULL DEFAULT 0');
+          await db.execute('''
+            CREATE TABLE IF NOT EXISTS shift_nozzle_details (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              shift_id INTEGER NOT NULL,
+              nozzle_title TEXT NOT NULL,
+              fuel_type TEXT NOT NULL,
+              price_per_liter REAL NOT NULL,
+              previous_reading REAL,
+              current_reading REAL NOT NULL,
+              tank_return REAL NOT NULL,
+              net_liters REAL NOT NULL,
+              amount REAL NOT NULL,
+              FOREIGN KEY (shift_id) REFERENCES shift_closures (id) ON DELETE CASCADE
+            )
+          ''');
         }
       },
     );
     return _db!;
   }
 
-  Future<List<NozzleRecord>> getNozzles() async {
+  Future<void> _createTables(Database db) async {
+    await db.execute('''
+      CREATE TABLE nozzles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL,
+        fuel_type TEXT NOT NULL,
+        price_per_liter REAL NOT NULL,
+        previous_reading REAL,
+        is_active INTEGER NOT NULL DEFAULT 1
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE shift_closures (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        worker_name TEXT NOT NULL,
+        opened_at TEXT NOT NULL,
+        closed_at TEXT NOT NULL,
+        total_liters REAL NOT NULL,
+        total_amount REAL NOT NULL,
+        expenses REAL NOT NULL DEFAULT 0,
+        cash_collected REAL NOT NULL DEFAULT 0,
+        variance REAL NOT NULL DEFAULT 0
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE shift_nozzle_details (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        shift_id INTEGER NOT NULL,
+        nozzle_title TEXT NOT NULL,
+        fuel_type TEXT NOT NULL,
+        price_per_liter REAL NOT NULL,
+        previous_reading REAL,
+        current_reading REAL NOT NULL,
+        tank_return REAL NOT NULL,
+        net_liters REAL NOT NULL,
+        amount REAL NOT NULL,
+        FOREIGN KEY (shift_id) REFERENCES shift_closures (id) ON DELETE CASCADE
+      )
+    ''');
+
+    final initialNozzles = [
+      {'title': 'مضخة 1 - مسدس 1', 'fuel_type': 'بنزين', 'price_per_liter': 2.50, 'previous_reading': null, 'is_active': 1},
+      {'title': 'مضخة 1 - مسدس 2', 'fuel_type': 'بنزين', 'price_per_liter': 2.50, 'previous_reading': null, 'is_active': 1},
+      {'title': 'مضخة 2 - مسدس 1', 'fuel_type': 'ديزل', 'price_per_liter': 2.10, 'previous_reading': null, 'is_active': 1},
+      {'title': 'مضخة 2 - مسدس 2', 'fuel_type': 'ديزل', 'price_per_liter': 2.10, 'previous_reading': null, 'is_active': 1},
+    ];
+
+    for (final nozzle in initialNozzles) {
+      await db.insert('nozzles', nozzle);
+    }
+  }
+
+  Future<List<NozzleRecord>> getNozzles({bool onlyActive = false}) async {
     final db = await database;
-    final rows = await db.query('nozzles', orderBy: 'id ASC');
+    final rows = await db.query(
+      'nozzles',
+      where: onlyActive ? 'is_active = 1' : null,
+      orderBy: 'id ASC',
+    );
     return rows.map((row) {
       final rawPrev = row['previous_reading'];
       return NozzleRecord(
@@ -109,28 +201,83 @@ class StationDatabase {
         fuelType: row['fuel_type'] as String,
         pricePerLiter: (row['price_per_liter'] as num).toDouble(),
         previousReading: rawPrev == null ? null : (rawPrev as num).toDouble(),
+        isActive: ((row['is_active'] as int?) ?? 1) == 1,
       );
     }).toList();
   }
 
+  Future<void> addNozzle({
+    required String title,
+    required String fuelType,
+    required double pricePerLiter,
+  }) async {
+    final db = await database;
+    await db.insert('nozzles', {
+      'title': title.trim(),
+      'fuel_type': fuelType.trim(),
+      'price_per_liter': pricePerLiter,
+      'previous_reading': null,
+      'is_active': 1,
+    });
+  }
+
+  Future<void> updateNozzle({
+    required int id,
+    required String title,
+    required String fuelType,
+    required double pricePerLiter,
+    required bool isActive,
+  }) async {
+    final db = await database;
+    await db.update(
+      'nozzles',
+      {
+        'title': title.trim(),
+        'fuel_type': fuelType.trim(),
+        'price_per_liter': pricePerLiter,
+        'is_active': isActive ? 1 : 0,
+      },
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
   Future<void> closeShiftAndCarryForward({
+    required String workerName,
+    required String openedAt,
     required Map<int, double> currentReadings,
     required Map<int, double> tankReturns,
     required List<NozzleRecord> nozzles,
+    required double expenses,
+    required double cashCollected,
   }) async {
     final db = await database;
     double totalLiters = 0;
     double totalAmount = 0;
 
     await db.transaction((txn) async {
+      final detailsToInsert = >[];
+
       for (final nozzle in nozzles) {
         final current = currentReadings[nozzle.id]!;
         final returned = tankReturns[nozzle.id] ?? 0;
-        final prev = nozzle.previousReading ?? current;
-        final netLiters = (current - prev - returned).clamp(0, double.infinity);
+        final prev = nozzle.previousReading;
+        final netLiters = prev == null ? 0.0 : (current - prev - returned).clamp(0.0, double.infinity);
+        final amount = netLiters * nozzle.pricePerLiter;
 
         totalLiters += netLiters;
-        totalAmount += netLiters * nozzle.pricePerLiter;
+        totalAmount += amount;
+
+        detailsToInsert.add({
+          'nozzle_title': nozzle.title,
+          'fuel_type': nozzle.fuelType,
+          'price_per_liter': nozzle.pricePerLiter,
+          'previous_reading': prev,
+          'current_reading': current,
+          'tank_return': returned,
+          'net_liters': netLiters,
+          'amount': amount,
+        });
 
         await txn.update(
           'nozzles',
@@ -140,26 +287,136 @@ class StationDatabase {
         );
       }
 
-      await txn.insert('shift_closures', {
+      final expectedCash = (totalAmount - expenses).clamp(0.0, double.infinity);
+      final variance = cashCollected - expectedCash;
+
+      final shiftId = await txn.insert('shift_closures', {
+        'worker_name': workerName.trim().isEmpty ? 'عامل الوردية' : workerName.trim(),
+        'opened_at': openedAt,
         'closed_at': DateTime.now().toIso8601String(),
         'total_liters': totalLiters,
         'total_amount': totalAmount,
+        'expenses': expenses,
+        'cash_collected': cashCollected,
+        'variance': variance,
       });
+
+      for (final d in detailsToInsert) {
+        await txn.insert('shift_nozzle_details', {
+          'shift_id': shiftId,
+          ...d,
+        });
+      }
     });
+  }
+
+  Future<List<ShiftSummary>> getShifts() async {
+    final db = await database;
+    final rows = await db.query('shift_closures', orderBy: 'id DESC');
+    return rows.map((row) {
+      return ShiftSummary(
+        id: row['id'] as int,
+        workerName: (row['worker_name'] as String?) ?? 'عامل الوردية',
+        openedAt: (row['opened_at'] as String?) ?? '',
+        closedAt: (row['closed_at'] as String?) ?? '',
+        totalLiters: ((row['total_liters'] as num?) ?? 0).toDouble(),
+        totalAmount: ((row['total_amount'] as num?) ?? 0).toDouble(),
+        expenses: ((row['expenses'] as num?) ?? 0).toDouble(),
+        cashCollected: ((row['cash_collected'] as num?) ?? 0).toDouble(),
+        variance: ((row['variance'] as num?) ?? 0).toDouble(),
+      );
+    }).toList();
+  }
+
+  Future<List<ShiftNozzleDetail>> getShiftDetails(int shiftId) async {
+    final db = await database;
+    final rows = await db.query(
+      'shift_nozzle_details',
+      where: 'shift_id = ?',
+      whereArgs: [shiftId],
+      orderBy: 'id ASC',
+    );
+    return rows.map((row) {
+      final rawPrev = row['previous_reading'];
+      return ShiftNozzleDetail(
+        nozzleTitle: row['nozzle_title'] as String,
+        fuelType: row['fuel_type'] as String,
+        pricePerLiter: (row['price_per_liter'] as num).toDouble(),
+        previousReading: rawPrev == null ? null : (rawPrev as num).toDouble(),
+        currentReading: (row['current_reading'] as num).toDouble(),
+        tankReturn: (row['tank_return'] as num).toDouble(),
+        netLiters: (row['net_liters'] as num).toDouble(),
+        amount: (row['amount'] as num).toDouble(),
+      );
+    }).toList();
   }
 }
 
-class OpenShiftScreen extends StatefulWidget {
-  const OpenShiftScreen({super.key});
+class MainShellScreen extends StatefulWidget {
+  const MainShellScreen({super.key});
 
   @override
-  State<OpenShiftScreen> createState() => _OpenShiftScreenState();
+  State<MainShellScreen> createState() => _MainShellScreenState();
 }
 
-class _OpenShiftScreenState extends State<OpenShiftScreen> {
+class _MainShellScreenState extends State<MainShellScreen> {
+  int _selectedIndex = 0;
+  int _refreshTick = 0;
+
+  void _notifyDataChanged() {
+    setState(() => _refreshTick++);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pages = [
+      OpenShiftTab(
+        key: ValueKey('shift_$_refreshTick'),
+        onShiftClosed: _notifyDataChanged,
+      ),
+      ShiftsHistoryTab(
+        key: ValueKey('history_$_refreshTick'),
+      ),
+      NozzlesManagerTab(
+        key: ValueKey('nozzles_$_refreshTick'),
+        onNozzlesUpdated: _notifyDataChanged,
+      ),
+    ];
+
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: Scaffold(
+        body: pages[_selectedIndex],
+        bottomNavigationBar: NavigationBar(
+          selectedIndex: _selectedIndex,
+          onDestinationSelected: (idx) => setState(() => _selectedIndex = idx),
+          destinations: const [
+            NavigationDestination(icon: Icon(Icons.local_gas_station), label: 'الوردية'),
+            NavigationDestination(icon: Icon(Icons.history), label: 'السجل'),
+            NavigationDestination(icon: Icon(Icons.tune), label: 'المسدسات'),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class OpenShiftTab extends StatefulWidget {
+  final VoidCallback onShiftClosed;
+
+  const OpenShiftTab({super.key, required this.onShiftClosed});
+
+  @override
+  State<OpenShiftTab> createState() => _OpenShiftTabState();
+}
+
+class _OpenShiftTabState extends State<OpenShiftTab> {
   List<NozzleRecord> _nozzles = [];
   final Map<int, TextEditingController> _currentControllers = {};
   final Map<int, TextEditingController> _returnControllers = {};
+  final TextEditingController _workerController = TextEditingController(text: 'عامل الوردية');
+  final TextEditingController _expensesController = TextEditingController();
+  final TextEditingController _cashController = TextEditingController();
   bool _loading = true;
   bool _saving = false;
   late final String _shiftStartedAt;
@@ -176,7 +433,7 @@ class _OpenShiftScreenState extends State<OpenShiftScreen> {
 
   Future<void> _loadNozzles() async {
     setState(() => _loading = true);
-    final nozzles = await StationDatabase.instance.getNozzles();
+    final nozzles = await StationDatabase.instance.getNozzles(onlyActive: true);
 
     for (final c in _currentControllers.values) {
       c.dispose();
@@ -207,22 +464,59 @@ class _OpenShiftScreenState extends State<OpenShiftScreen> {
     for (final c in _returnControllers.values) {
       c.dispose();
     }
+    _workerController.dispose();
+    _expensesController.dispose();
+    _cashController.dispose();
     super.dispose();
   }
 
+  double get _expenses => double.tryParse(_expensesController.text.trim()) ?? 0.0;
+  double get _cashCollected => double.tryParse(_cashController.text.trim()) ?? 0.0;
+
+  double get _totalNetLiters {
+    double sum = 0;
+    for (final nozzle in _nozzles) {
+      final cur = double.tryParse(_currentControllers[nozzle.id]?.text.trim() ?? '');
+      final ret = double.tryParse(_returnControllers[nozzle.id]?.text.trim() ?? '') ?? 0.0;
+      if (cur != null && nozzle.previousReading != null && cur >= nozzle.previousReading!) {
+        sum += (cur - nozzle.previousReading! - ret).clamp(0.0, double.infinity);
+      }
+    }
+    return sum;
+  }
+
+  double get _totalAmount {
+    double sum = 0;
+    for (final nozzle in _nozzles) {
+      final cur = double.tryParse(_currentControllers[nozzle.id]?.text.trim() ?? '');
+      final ret = double.tryParse(_returnControllers[nozzle.id]?.text.trim() ?? '') ?? 0.0;
+      if (cur != null && nozzle.previousReading != null && cur >= nozzle.previousReading!) {
+        final net = (cur - nozzle.previousReading! - ret).clamp(0.0, double.infinity);
+        sum += net * nozzle.pricePerLiter;
+      }
+    }
+    return sum;
+  }
+
+  double get _expectedCash => (_totalAmount - _expenses).clamp(0.0, double.infinity);
+  double get _variance => _cashCollected - _expectedCash;
+
   bool get _canCloseShift {
     if (_nozzles.isEmpty || _saving) return false;
+    if (_expenses < 0 || _cashCollected < 0) return false;
+
     for (final nozzle in _nozzles) {
       final currentText = _currentControllers[nozzle.id]?.text.trim() ?? '';
       final currentVal = double.tryParse(currentText);
-      if (currentVal == null) return false;
+      if (currentVal == null || currentVal < 0) return false;
 
       final returnText = _returnControllers[nozzle.id]?.text.trim() ?? '';
       final returnVal = returnText.isEmpty ? 0.0 : double.tryParse(returnText);
       if (returnVal == null || returnVal < 0) return false;
 
-      if (nozzle.previousReading != null && currentVal < nozzle.previousReading!) {
-        return false;
+      if (nozzle.previousReading != null) {
+        if (currentVal < nozzle.previousReading!) return false;
+        if (returnVal > (currentVal - nozzle.previousReading!)) return false;
       }
     }
     return true;
@@ -233,8 +527,40 @@ class _OpenShiftScreenState extends State<OpenShiftScreen> {
     return val % 1 == 0 ? val.toInt().toString() : val.toString();
   }
 
-  Future<void> _handleCloseShift() async {
+  Future<void> _confirmAndCloseShift() async {
     if (!_canCloseShift) return;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('تأكيد إغلاق الوردية'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('العامل: ${_workerController.text.trim().isEmpty ? 'عامل الوردية' : _workerController.text.trim()}'),
+            Text('إجمالي اللترات: ${_totalNetLiters.toStringAsFixed(2)} لتر'),
+            Text('إجمالي المبيعات: ${_totalAmount.toStringAsFixed(2)}'),
+            Text('المصروفات: ${_expenses.toStringAsFixed(2)}'),
+            Text('المتوقع تحصيله: ${_expectedCash.toStringAsFixed(2)}'),
+            Text('النقد المحصل: ${_cashCollected.toStringAsFixed(2)}'),
+            Text(
+              'العجز / الزيادة: ${_variance >= 0 ? '+' : ''}${_variance.toStringAsFixed(2)}',
+              style: TextStyle(
+                fontWeight: FontWeight.bold,
+                color: _variance < 0 ? Colors.red : Colors.green.shade800,
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('اعتماد الإغلاق')),
+        ],
+      ),
+    );
+
+    if (confirmed != true) return;
 
     final currentReadings = <int, double>{};
     final tankReturns = <int, double>{};
@@ -248,15 +574,19 @@ class _OpenShiftScreenState extends State<OpenShiftScreen> {
     setState(() => _saving = true);
     try {
       await StationDatabase.instance.closeShiftAndCarryForward(
+        workerName: _workerController.text,
+        openedAt: _shiftStartedAt,
         currentReadings: currentReadings,
         tankReturns: tankReturns,
         nozzles: _nozzles,
+        expenses: _expenses,
+        cashCollected: _cashCollected,
       );
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('تم إغلاق الوردية وترحيل القراءات إلى القاعدة')),
+        const SnackBar(content: Text('تم إغلاق الوردية وحفظ التفاصيل في السجل')),
       );
-      await _loadNozzles();
+      widget.onShiftClosed();
     } finally {
       if (mounted) {
         setState(() => _saving = false);
@@ -266,34 +596,46 @@ class _OpenShiftScreenState extends State<OpenShiftScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Directionality(
-      textDirection: TextDirection.rtl,
-      child: Scaffold(
-        appBar: AppBar(
-          title: const Text('وردية مفتوحة'),
-        ),
-        body: _loading
-            ? const Center(child: CircularProgressIndicator())
-            : Column(
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-                    child: Align(
-                      alignment: Alignment.centerRight,
-                      child: Text(
-                        'عامل الوردية - منذ $_shiftStartedAt',
-                        style: Theme.of(context).textTheme.bodyMedium,
+    return Scaffold(
+      appBar: AppBar(title: const Text('وردية مفتوحة')),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                  child: Column(
+                    children: [
+                      TextField(
+                        controller: _workerController,
+                        decoration: const InputDecoration(
+                          labelText: 'اسم عامل الوردية',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
                       ),
-                    ),
+                      const SizedBox(height: 6),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: Text(
+                          'بدأت منذ $_shiftStartedAt',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
+                    ],
                   ),
-                  Expanded(
-                    child: ListView.builder(
-                      padding: const EdgeInsets.all(16),
-                      itemCount: _nozzles.length,
-                      itemBuilder: (context, index) {
-                        final nozzle = _nozzles[index];
+                ),
+                Expanded(
+                  child: ListView(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    children: [
+                      ..._nozzles.map((nozzle) {
                         final currentCtrl = _currentControllers[nozzle.id]!;
                         final returnCtrl = _returnControllers[nozzle.id]!;
+                        final curVal = double.tryParse(currentCtrl.text.trim());
+                        final retVal = double.tryParse(returnCtrl.text.trim()) ?? 0.0;
+                        final isInvalidReading =
+                            curVal != null && nozzle.previousReading != null && curVal < nozzle.previousReading!;
 
                         return Card(
                           margin: const EdgeInsets.only(bottom: 12),
@@ -307,14 +649,9 @@ class _OpenShiftScreenState extends State<OpenShiftScreen> {
                                   children: [
                                     Text(
                                       nozzle.title,
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.bold,
-                                        fontSize: 16,
-                                      ),
+                                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
                                     ),
-                                    Text(
-                                      '${nozzle.fuelType} - ${nozzle.pricePerLiter.toStringAsFixed(2)} للتر',
-                                    ),
+                                    Text('${nozzle.fuelType} - ${nozzle.pricePerLiter.toStringAsFixed(2)} للتر'),
                                   ],
                                 ),
                                 const SizedBox(height: 10),
@@ -323,10 +660,7 @@ class _OpenShiftScreenState extends State<OpenShiftScreen> {
                                   children: [
                                     const Text('القراءة السابقة'),
                                     Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 14,
-                                        vertical: 6,
-                                      ),
+                                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
                                       decoration: BoxDecoration(
                                         color: const Color(0xFF0F172A),
                                         borderRadius: BorderRadius.circular(10),
@@ -344,12 +678,11 @@ class _OpenShiftScreenState extends State<OpenShiftScreen> {
                                     Expanded(
                                       child: TextField(
                                         controller: currentCtrl,
-                                        keyboardType: const TextInputType.numberWithOptions(
-                                          decimal: true,
-                                        ),
-                                        decoration: const InputDecoration(
+                                        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                                        decoration: InputDecoration(
                                           labelText: 'القراءة الحالية',
-                                          border: OutlineInputBorder(),
+                                          border: const OutlineInputBorder(),
+                                          errorText: isInvalidReading ? 'أقل من السابقة' : null,
                                         ),
                                         onChanged: (_) => setState(() {}),
                                       ),
@@ -358,9 +691,7 @@ class _OpenShiftScreenState extends State<OpenShiftScreen> {
                                     Expanded(
                                       child: TextField(
                                         controller: returnCtrl,
-                                        keyboardType: const TextInputType.numberWithOptions(
-                                          decimal: true,
-                                        ),
+                                        keyboardType: const TextInputType.numberWithOptions(decimal: true),
                                         decoration: const InputDecoration(
                                           labelText: 'مرتجع للخزان',
                                           border: OutlineInputBorder(),
@@ -370,35 +701,331 @@ class _OpenShiftScreenState extends State<OpenShiftScreen> {
                                     ),
                                   ],
                                 ),
+                                if (curVal != null && nozzle.previousReading != null && !isInvalidReading) ...[
+                                  const SizedBox(height: 8),
+                                  Text(
+                                    'الصافي: ${((curVal - nozzle.previousReading! - retVal).clamp(0.0, double.infinity)).toStringAsFixed(2)} لتر',
+                                    style: Theme.of(context).textTheme.bodySmall,
+                                  ),
+                                ],
                               ],
                             ),
                           ),
                         );
-                      },
-                    ),
-                  ),
-                  SafeArea(
-                    child: Padding(
-                      padding: const EdgeInsets.all(16),
-                      child: SizedBox(
-                        width: double.infinity,
-                        height: 52,
-                        child: FilledButton(
-                          onPressed: _canCloseShift ? _handleCloseShift : null,
-                          child: _saving
-                              ? const SizedBox(
-                                  width: 22,
-                                  height: 22,
-                                  child: CircularProgressIndicator(strokeWidth: 2),
-                                )
-                              : const Text('إغلاق الوردية'),
+                      }),
+                      Card(
+                        margin: const EdgeInsets.only(bottom: 16),
+                        child: Padding(
+                          padding: const EdgeInsets.all(14),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              const Text(
+                                'تسوية الصندوق والمصروفات',
+                                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
+                              ),
+                              const SizedBox(height: 10),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: TextField(
+                                      controller: _expensesController,
+                                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                                      decoration: const InputDecoration(
+                                        labelText: 'المصروفات',
+                                        border: OutlineInputBorder(),
+                                      ),
+                                      onChanged: (_) => setState(() {}),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: TextField(
+                                      controller: _cashController,
+                                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                                      decoration: const InputDecoration(
+                                        labelText: 'النقد المحصل',
+                                        border: OutlineInputBorder(),
+                                      ),
+                                      onChanged: (_) => setState(() {}),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 10),
+                              Text('إجمالي المبيعات: ${_totalAmount.toStringAsFixed(2)}'),
+                              Text('المتوقع تحصيله: ${_expectedCash.toStringAsFixed(2)}'),
+                              Text(
+                                'العجز / الزيادة: ${_variance >= 0 ? '+' : ''}${_variance.toStringAsFixed(2)}',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  color: _variance < 0 ? Colors.red : Colors.green.shade800,
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
+                      ),
+                    ],
+                  ),
+                ),
+                SafeArea(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: SizedBox(
+                      width: double.infinity,
+                      height: 52,
+                      child: FilledButton(
+                        onPressed: _canCloseShift ? _confirmAndCloseShift : null,
+                        child: _saving
+                            ? const SizedBox(
+                                width: 22,
+                                height: 22,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Text('إغلاق الوردية'),
                       ),
                     ),
                   ),
-                ],
+                ),
+              ],
+            ),
+    );
+  }
+}
+
+class ShiftsHistoryTab extends StatefulWidget {
+  const ShiftsHistoryTab({super.key});
+
+  @override
+  State<ShiftsHistoryTab> createState() => _ShiftsHistoryTabState();
+}
+
+class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
+  late Future<List<ShiftSummary>> _shiftsFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _shiftsFuture = StationDatabase.instance.getShifts();
+  }
+
+  Future<void> _openDetails(ShiftSummary shift) async {
+    final details = await StationDatabase.instance.getShiftDetails(shift.id);
+    if (!mounted) return;
+    showModalBottomSheet(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: ListView(
+            children: [
+              Text('وردية #${shift.id} - ${shift.workerName}', style: Theme.of(ctx).textTheme.titleMedium),
+              const SizedBox(height: 8),
+              ...details.map(
+                (d) => ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text('${d.nozzleTitle} (${d.fuelType})'),
+                  subtitle: Text(
+                    'السابقة: ${d.previousReading?.toString() ?? 'غير مسجلة'} | الحالية: ${d.currentReading} | مرتجع: ${d.tankReturn}',
+                  ),
+                  trailing: Text('${d.netLiters.toStringAsFixed(1)} لتر'),
+                ),
               ),
+            ],
+          ),
+        ),
       ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('سجل الورديات')),
+      body: FutureBuilder<List<ShiftSummary>>(
+        future: _shiftsFuture,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState != ConnectionState.done) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          final shifts = snapshot.data ?? [];
+          if (shifts.isEmpty) {
+            return const Center(child: Text('لا توجد ورديات مغلقة بعد'));
+          }
+          return ListView.builder(
+            padding: const EdgeInsets.all(16),
+            itemCount: shifts.length,
+            itemBuilder: (context, index) {
+              final s = shifts[index];
+              return Card(
+                margin: const EdgeInsets.only(bottom: 10),
+                child: ListTile(
+                  onTap: () => _openDetails(s),
+                  title: Text('وردية #${s.id} - ${s.workerName}'),
+                  subtitle: Text(
+                    'اللترات: ${s.totalLiters.toStringAsFixed(1)} | المبيعات: ${s.totalAmount.toStringAsFixed(2)} | المصروفات: ${s.expenses.toStringAsFixed(2)}',
+                  ),
+                  trailing: Text(
+                    '${s.variance >= 0 ? '+' : ''}${s.variance.toStringAsFixed(2)}',
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      color: s.variance < 0 ? Colors.red : Colors.green.shade800,
+                    ),
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+}
+
+class NozzlesManagerTab extends StatefulWidget {
+  final VoidCallback onNozzlesUpdated;
+
+  const NozzlesManagerTab({super.key, required this.onNozzlesUpdated});
+
+  @override
+  State<NozzlesManagerTab> createState() => _NozzlesManagerTabState();
+}
+
+class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
+  List<NozzleRecord> _nozzles = [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() => _loading = true);
+    final list = await StationDatabase.instance.getNozzles(onlyActive: false);
+    if (!mounted) return;
+    setState(() {
+      _nozzles = list;
+      _loading = false;
+    });
+  }
+
+  Future<void> _showNozzleDialog({NozzleRecord? existing}) async {
+    final titleCtrl = TextEditingController(text: existing?.title ?? '');
+    final priceCtrl = TextEditingController(
+      text: existing != null ? existing.pricePerLiter.toString() : '',
+    );
+    String fuelType = existing?.fuelType ?? 'بنزين';
+    bool isActive = existing?.isActive ?? true;
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Text(existing == null ? 'إضافة مسدس' : 'تعديل مسدس'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: titleCtrl,
+                decoration: const InputDecoration(labelText: 'اسم المضخة / المسدس'),
+              ),
+              const SizedBox(height: 10),
+              DropdownButtonFormField<String>(
+                value: fuelType,
+                items: const [
+                  DropdownMenuItem(value: 'بنزين', child: Text('بنزين')),
+                  DropdownMenuItem(value: 'ديزل', child: Text('ديزل')),
+                ],
+                onChanged: (v) => setDialogState(() => fuelType = v ?? 'بنزين'),
+                decoration: const InputDecoration(labelText: 'نوع الوقود'),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: priceCtrl,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(labelText: 'سعر اللتر'),
+              ),
+              if (existing != null)
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('نشط في الوردية'),
+                  value: isActive,
+                  onChanged: (v) => setDialogState(() => isActive = v),
+                ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+            FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('حفظ')),
+          ],
+        ),
+      ),
+    );
+
+    if (saved != true) return;
+    final price = double.tryParse(priceCtrl.text.trim());
+    if (titleCtrl.text.trim().isEmpty || price == null || price <= 0) return;
+
+    if (existing == null) {
+      await StationDatabase.instance.addNozzle(
+        title: titleCtrl.text,
+        fuelType: fuelType,
+        pricePerLiter: price,
+      );
+    } else {
+      await StationDatabase.instance.updateNozzle(
+        id: existing.id,
+        title: titleCtrl.text,
+        fuelType: fuelType,
+        pricePerLiter: price,
+        isActive: isActive,
+      );
+    }
+
+    await _load();
+    widget.onNozzlesUpdated();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('إدارة المسدسات والأسعار')),
+      floatingActionButton: FloatingActionButton(
+        onPressed: () => _showNozzleDialog(),
+        child: const Icon(Icons.add),
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView.builder(
+              padding: const EdgeInsets.all(16),
+              itemCount: _nozzles.length,
+              itemBuilder: (context, index) {
+                final n = _nozzles[index];
+                return Card(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  child: ListTile(
+                    title: Text(n.title),
+                    subtitle: Text(
+                      '${n.fuelType} - ${n.pricePerLiter.toStringAsFixed(2)} للتر | السابقة: ${n.previousReading?.toString() ?? 'غير مسجلة'}',
+                    ),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(n.isActive ? Icons.check_circle : Icons.pause_circle_outline),
+                        IconButton(
+                          icon: const Icon(Icons.edit),
+                          onPressed: () => _showNozzleDialog(existing: n),
+                        ),
+                      ],
+                    ),
+                  ),
+                );
+              },
+            ),
     );
   }
 }
