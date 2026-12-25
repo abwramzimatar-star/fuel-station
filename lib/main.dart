@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:path/path.dart' as p;
+import 'package:sqflite/sqflite.dart';
 
-void main() {
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
   runApp(const FuelShiftApp());
 }
 
@@ -10,53 +13,139 @@ class FuelShiftApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      title: 'وردية المحطة',
       debugShowCheckedModeBanner: false,
-      title: 'نظام المحروقات - الوردية',
       theme: ThemeData(
         useMaterial3: true,
         colorSchemeSeed: const Color(0xFF0F172A),
       ),
-      home: const Directionality(
-        textDirection: TextDirection.rtl,
-        child: OpenShiftScreen(),
-      ),
+      home: const OpenShiftScreen(),
     );
   }
 }
 
-class NozzleReading {
-  final String id;
+class NozzleRecord {
+  final int id;
   final String title;
   final String fuelType;
   final double pricePerLiter;
-  final double previousReading;
-  double? currentReading;
-  double returnToTank;
+  final double? previousReading;
 
-  NozzleReading({
+  const NozzleRecord({
     required this.id,
     required this.title,
     required this.fuelType,
     required this.pricePerLiter,
-    required this.previousReading,
-    this.currentReading,
-    this.returnToTank = 0,
+    this.previousReading,
   });
 
-  double get netLiters {
-    if (currentReading == null) return 0;
-    final diff = currentReading! - previousReading;
-    final net = diff - returnToTank;
-    return net < 0 ? 0 : net;
+  NozzleRecord copyWith({double? previousReading}) {
+    return NozzleRecord(
+      id: id,
+      title: title,
+      fuelType: fuelType,
+      pricePerLiter: pricePerLiter,
+      previousReading: previousReading,
+    );
+  }
+}
+
+class StationDatabase {
+  StationDatabase._();
+  static final StationDatabase instance = StationDatabase._();
+
+  Database? _db;
+
+  Future<Database> get database async {
+    if (_db != null) return _db!;
+    final dbPath = p.join(await getDatabasesPath(), 'fuel_station.db');
+    _db = await openDatabase(
+      dbPath,
+      version: 1,
+      onCreate: (db, version) async {
+        await db.execute('''
+          CREATE TABLE nozzles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            fuel_type TEXT NOT NULL,
+            price_per_liter REAL NOT NULL,
+            previous_reading REAL
+          )
+        ''');
+
+        await db.execute('''
+          CREATE TABLE shift_closures (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            closed_at TEXT NOT NULL,
+            total_liters REAL NOT NULL,
+            total_amount REAL NOT NULL
+          )
+        ''');
+
+        // تعريف المسدسات فقط بدون أي قراءات ابتدائية وهمية
+        final initialNozzles = [
+          {'title': 'مضخة 1 - مسدس 1', 'fuel_type': 'بنزين', 'price_per_liter': 2.50, 'previous_reading': null},
+          {'title': 'مضخة 1 - مسدس 2', 'fuel_type': 'بنزين', 'price_per_liter': 2.50, 'previous_reading': null},
+          {'title': 'مضخة 2 - مسدس 1', 'fuel_type': 'ديزل', 'price_per_liter': 2.10, 'previous_reading': null},
+          {'title': 'مضخة 2 - مسدس 2', 'fuel_type': 'ديزل', 'price_per_liter': 2.10, 'previous_reading': null},
+        ];
+
+        for (final nozzle in initialNozzles) {
+          await db.insert('nozzles', nozzle);
+        }
+      },
+    );
+    return _db!;
   }
 
-  double get totalAmount => netLiters * pricePerLiter;
+  Future<List<NozzleRecord>> getNozzles() async {
+    final db = await database;
+    final rows = await db.query('nozzles', orderBy: 'id ASC');
+    return rows.map((row) {
+      final rawPrev = row['previous_reading'];
+      return NozzleRecord(
+        id: row['id'] as int,
+        title: row['title'] as String,
+        fuelType: row['fuel_type'] as String,
+        pricePerLiter: (row['price_per_liter'] as num).toDouble(),
+        previousReading: rawPrev == null ? null : (rawPrev as num).toDouble(),
+      );
+    }).toList();
+  }
 
-  bool get isValid {
-    if (currentReading == null) return false;
-    if (currentReading! < previousReading) return false;
-    if (returnToTank < 0) return false;
-    return returnToTank <= (currentReading! - previousReading);
+  Future<void> closeShiftAndCarryForward({
+    required Map<int, double> currentReadings,
+    required Map<int, double> tankReturns,
+    required List<NozzleRecord> nozzles,
+  }) async {
+    final db = await database;
+    double totalLiters = 0;
+    double totalAmount = 0;
+
+    await db.transaction((txn) async {
+      for (final nozzle in nozzles) {
+        final current = currentReadings[nozzle.id]!;
+        final returned = tankReturns[nozzle.id] ?? 0;
+        final prev = nozzle.previousReading ?? current;
+        final netLiters = (current - prev - returned).clamp(0, double.infinity);
+
+        totalLiters += netLiters;
+        totalAmount += netLiters * nozzle.pricePerLiter;
+
+        await txn.update(
+          'nozzles',
+          {'previous_reading': current},
+          where: 'id = ?',
+          whereArgs: [nozzle.id],
+        );
+      }
+
+      await txn.insert('shift_closures', {
+        'closed_at': DateTime.now().toIso8601String(),
+        'total_liters': totalLiters,
+        'total_amount': totalAmount,
+      });
+    });
   }
 }
 
@@ -68,332 +157,247 @@ class OpenShiftScreen extends StatefulWidget {
 }
 
 class _OpenShiftScreenState extends State<OpenShiftScreen> {
-  final String workerInfo = 'عامل الوردية - منذ 25-12-2026 06:48';
+  List<NozzleRecord> _nozzles = [];
+  final Map<int, TextEditingController> _currentControllers = {};
+  final Map<int, TextEditingController> _returnControllers = {};
+  bool _loading = true;
+  bool _saving = false;
+  late final String _shiftStartedAt;
 
-  final List<NozzleReading> nozzles = [
-    NozzleReading(
-      id: 'p1_n1',
-      title: 'مضخة 1 - مسدس 1',
-      fuelType: 'بنزين',
-      pricePerLiter: 2.50,
-      previousReading: 12500,
-    ),
-    NozzleReading(
-      id: 'p1_n2',
-      title: 'مضخة 1 - مسدس 2',
-      fuelType: 'بنزين',
-      pricePerLiter: 2.50,
-      previousReading: 8300,
-    ),
-    NozzleReading(
-      id: 'p2_n1',
-      title: 'مضخة 2 - مسدس 1',
-      fuelType: 'ديزل',
-      pricePerLiter: 2.10,
-      previousReading: 20100,
-    ),
-    NozzleReading(
-      id: 'p2_n2',
-      title: 'مضخة 2 - مسدس 2',
-      fuelType: 'ديزل',
-      pricePerLiter: 2.10,
-      previousReading: 15750,
-    ),
-  ];
-
-  bool get canCloseShift => nozzles.every((n) => n.isValid);
-
-  double get totalLiters =>
-      nozzles.fold(0, (sum, item) => sum + item.netLiters);
-
-  double get totalRevenue =>
-      nozzles.fold(0, (sum, item) => sum + item.totalAmount);
-
-  Future<void> _editNumberDialog({
-    required String title,
-    required String label,
-    required double initialValue,
-    required ValueChanged<double> onSaved,
-  }) async {
-    final controller = TextEditingController(
-      text: initialValue == 0 ? '' : initialValue.toString(),
-    );
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => Directionality(
-        textDirection: TextDirection.rtl,
-        child: AlertDialog(
-          title: Text(title),
-          content: TextField(
-            controller: controller,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: InputDecoration(labelText: label, border: const OutlineInputBorder()),
-            autofocus: true,
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: const Text('إلغاء'),
-            ),
-            FilledButton(
-              onPressed: () {
-                final parsed = double.tryParse(controller.text.trim());
-                if (parsed != null) {
-                  setState(() => onSaved(parsed));
-                }
-                Navigator.pop(ctx);
-              },
-              child: const Text('حفظ'),
-            ),
-          ],
-        ),
-      ),
-    );
+  @override
+  void initState() {
+    super.initState();
+    final now = DateTime.now();
+    _shiftStartedAt =
+        '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')} '
+        '${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
+    _loadNozzles();
   }
 
-  void _closeShift() {
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (ctx) => Directionality(
-        textDirection: TextDirection.rtl,
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text(
-                'ملخص إغلاق الوردية',
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 12),
-              Text('إجمالي اللترات الصافية: ${totalLiters.toStringAsFixed(2)} لتر'),
-              const SizedBox(height: 6),
-              Text('إجمالي المبيعات: ${totalRevenue.toStringAsFixed(2)}'),
-              const SizedBox(height: 16),
-              ...nozzles.map(
-                (n) => Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 2),
-                  child: Text(
-                    '${n.title}: ${n.netLiters.toStringAsFixed(1)} لتر (${n.totalAmount.toStringAsFixed(2)})',
-                  ),
-                ),
-              ),
-              const SizedBox(height: 16),
-              FilledButton(
-                onPressed: () {
-                  Navigator.pop(ctx);
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('تم اعتماد إغلاق الوردية محلياً')),
-                  );
-                },
-                child: const Text('تأكيد وترحيل الوردية'),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
+  Future<void> _loadNozzles() async {
+    setState(() => _loading = true);
+    final nozzles = await StationDatabase.instance.getNozzles();
+
+    for (final c in _currentControllers.values) {
+      c.dispose();
+    }
+    for (final c in _returnControllers.values) {
+      c.dispose();
+    }
+    _currentControllers.clear();
+    _returnControllers.clear();
+
+    for (final nozzle in nozzles) {
+      _currentControllers[nozzle.id] = TextEditingController();
+      _returnControllers[nozzle.id] = TextEditingController();
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _nozzles = nozzles;
+      _loading = false;
+    });
+  }
+
+  @override
+  void dispose() {
+    for (final c in _currentControllers.values) {
+      c.dispose();
+    }
+    for (final c in _returnControllers.values) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
+  bool get _canCloseShift {
+    if (_nozzles.isEmpty || _saving) return false;
+    for (final nozzle in _nozzles) {
+      final currentText = _currentControllers[nozzle.id]?.text.trim() ?? '';
+      final currentVal = double.tryParse(currentText);
+      if (currentVal == null) return false;
+
+      final returnText = _returnControllers[nozzle.id]?.text.trim() ?? '';
+      final returnVal = returnText.isEmpty ? 0.0 : double.tryParse(returnText);
+      if (returnVal == null || returnVal < 0) return false;
+
+      if (nozzle.previousReading != null && currentVal < nozzle.previousReading!) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  String _formatReading(double? val) {
+    if (val == null) return 'غير مسجلة';
+    return val % 1 == 0 ? val.toInt().toString() : val.toString();
+  }
+
+  Future<void> _handleCloseShift() async {
+    if (!_canCloseShift) return;
+
+    final currentReadings = <int, double>{};
+    final tankReturns = <int, double>{};
+
+    for (final nozzle in _nozzles) {
+      currentReadings[nozzle.id] = double.parse(_currentControllers[nozzle.id]!.text.trim());
+      final retText = _returnControllers[nozzle.id]!.text.trim();
+      tankReturns[nozzle.id] = retText.isEmpty ? 0.0 : double.parse(retText);
+    }
+
+    setState(() => _saving = true);
+    try {
+      await StationDatabase.instance.closeShiftAndCarryForward(
+        currentReadings: currentReadings,
+        tankReturns: tankReturns,
+        nozzles: _nozzles,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('تم إغلاق الوردية وترحيل القراءات إلى القاعدة')),
+      );
+      await _loadNozzles();
+    } finally {
+      if (mounted) {
+        setState(() => _saving = false);
+      }
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFFF3F4F6),
-      appBar: AppBar(
-        backgroundColor: const Color(0xFFF3F4F6),
-        title: const Text(
-          'وردية مفتوحة',
-          style: TextStyle(fontWeight: FontWeight.bold),
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('وردية مفتوحة'),
         ),
-        centerTitle: false,
-      ),
-      body: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-            child: Align(
-              alignment: Alignment.centerRight,
-              child: Text(
-                workerInfo,
-                style: const TextStyle(color: Color(0xFF4B5563), fontSize: 14),
-              ),
-            ),
-          ),
-          Expanded(
-            child: ListView.builder(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-              itemCount: nozzles.length,
-              itemBuilder: (context, index) {
-                final item = nozzles[index];
-                return _NozzleCard(
-                  item: item,
-                  onTapCurrent: () => _editNumberDialog(
-                    title: item.title,
-                    label: 'القراءة الحالية (يجب أن تكون >= ${item.previousReading})',
-                    initialValue: item.currentReading ?? item.previousReading,
-                    onSaved: (val) => item.currentReading = val,
-                  ),
-                  onTapReturn: () => _editNumberDialog(
-                    title: item.title,
-                    label: 'مرتجع للخزان (لترات)',
-                    initialValue: item.returnToTank,
-                    onSaved: (val) => item.returnToTank = val,
-                  ),
-                );
-              },
-            ),
-          ),
-          SafeArea(
-            top: false,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-              child: SizedBox(
-                width: double.infinity,
-                height: 52,
-                child: FilledButton(
-                  onPressed: canCloseShift ? _closeShift : null,
-                  style: FilledButton.styleFrom(
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                  ),
-                  child: Text(
-                    canCloseShift
-                        ? 'إغلاق الوردية (${totalRevenue.toStringAsFixed(2)})'
-                        : 'إغلاق الوردية',
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _NozzleCard extends StatelessWidget {
-  final NozzleReading item;
-  final VoidCallback onTapCurrent;
-  final VoidCallback onTapReturn;
-
-  const _NozzleCard({
-    required this.item,
-    required this.onTapCurrent,
-    required this.onTapReturn,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final hasCurrent = item.currentReading != null;
-    final errorText = hasCurrent && !item.isValid
-        ? 'تحقق من القراءة الحالية أو المرتجع'
-        : null;
-
-    return Card(
-      margin: const EdgeInsets.only(bottom: 14),
-      color: Colors.white,
-      elevation: 0,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(18),
-        side: BorderSide(
-          color: errorText != null ? Colors.red : const Color(0xFFE5E7EB),
-        ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Text(
-                  '${item.fuelType} - ${item.pricePerLiter.toStringAsFixed(2)} للتر',
-                  style: const TextStyle(color: Color(0xFF4B5563), fontSize: 14),
-                ),
-                Text(
-                  item.title,
-                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-                ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF0F172A),
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: Text(
-                    item.previousReading.toStringAsFixed(0),
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 20,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ),
-                const Text(
-                  'القراءة السابقة',
-                  style: TextStyle(color: Color(0xFF374151), fontSize: 15),
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: onTapReturn,
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
+        body: _loading
+            ? const Center(child: CircularProgressIndicator())
+            : Column(
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: Text(
+                        'عامل الوردية - منذ $_shiftStartedAt',
+                        style: Theme.of(context).textTheme.bodyMedium,
                       ),
                     ),
-                    child: Text(
-                      item.returnToTank > 0
-                          ? 'مرتجع: ${item.returnToTank.toStringAsFixed(0)}'
-                          : 'مرتجع للخزان',
+                  ),
+                  Expanded(
+                    child: ListView.builder(
+                      padding: const EdgeInsets.all(16),
+                      itemCount: _nozzles.length,
+                      itemBuilder: (context, index) {
+                        final nozzle = _nozzles[index];
+                        final currentCtrl = _currentControllers[nozzle.id]!;
+                        final returnCtrl = _returnControllers[nozzle.id]!;
+
+                        return Card(
+                          margin: const EdgeInsets.only(bottom: 12),
+                          child: Padding(
+                            padding: const EdgeInsets.all(14),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Text(
+                                      nozzle.title,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 16,
+                                      ),
+                                    ),
+                                    Text(
+                                      '${nozzle.fuelType} - ${nozzle.pricePerLiter.toStringAsFixed(2)} للتر',
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 10),
+                                Row(
+                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    const Text('القراءة السابقة'),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                        vertical: 6,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFF0F172A),
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      child: Text(
+                                        _formatReading(nozzle.previousReading),
+                                        style: const TextStyle(color: Colors.white),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 12),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: TextField(
+                                        controller: currentCtrl,
+                                        keyboardType: const TextInputType.numberWithOptions(
+                                          decimal: true,
+                                        ),
+                                        decoration: const InputDecoration(
+                                          labelText: 'القراءة الحالية',
+                                          border: OutlineInputBorder(),
+                                        ),
+                                        onChanged: (_) => setState(() {}),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: TextField(
+                                        controller: returnCtrl,
+                                        keyboardType: const TextInputType.numberWithOptions(
+                                          decimal: true,
+                                        ),
+                                        decoration: const InputDecoration(
+                                          labelText: 'مرتجع للخزان',
+                                          border: OutlineInputBorder(),
+                                        ),
+                                        onChanged: (_) => setState(() {}),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        );
+                      },
                     ),
                   ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: onTapCurrent,
-                    style: OutlinedButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(vertical: 14),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(12),
+                  SafeArea(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: SizedBox(
+                        width: double.infinity,
+                        height: 52,
+                        child: FilledButton(
+                          onPressed: _canCloseShift ? _handleCloseShift : null,
+                          child: _saving
+                              ? const SizedBox(
+                                  width: 22,
+                                  height: 22,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Text('إغلاق الوردية'),
+                        ),
                       ),
                     ),
-                    child: Text(
-                      hasCurrent
-                          ? 'الحالية: ${item.currentReading!.toStringAsFixed(0)}'
-                          : 'القراءة الحالية',
-                    ),
                   ),
-                ),
-              ],
-            ),
-            if (errorText != null) ...[
-              const SizedBox(height: 8),
-              Align(
-                alignment: Alignment.centerRight,
-                child: Text(
-                  errorText,
-                  style: const TextStyle(color: Colors.red, fontSize: 12),
-                ),
+                ],
               ),
-            ],
-          ],
-        ),
       ),
     );
   }
