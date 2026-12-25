@@ -257,7 +257,7 @@ class StationDatabase {
     double totalAmount = 0;
 
     await db.transaction((txn) async {
-      final detailsToInsert = >[];
+      final detailsToInsert = <Map<String, Object?>>[];
 
       for (final nozzle in nozzles) {
         final current = currentReadings[nozzle.id]!;
