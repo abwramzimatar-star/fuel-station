@@ -103,6 +103,9 @@ class StationDatabase {
     _db = await openDatabase(
       dbPath,
       version: 3,
+      onConfigure: (db) async {
+        await db.execute('PRAGMA foreign_keys = ON');
+      },
       onCreate: (db, version) async {
         await _createTables(db);
       },
@@ -262,6 +265,10 @@ class StationDatabase {
     required double expenses,
     required double cashCollected,
   }) async {
+    if (creditSales < 0 || expenses < 0 || cashCollected < 0) {
+      throw ArgumentError('لا يجوز استخدام قيم سالبة في تسوية الوردية');
+    }
+
     final db = await database;
     double totalLiters = 0;
     double totalAmount = 0;
@@ -270,9 +277,23 @@ class StationDatabase {
       final detailsToInsert = <Map<String, Object?>>[];
 
       for (final nozzle in nozzles) {
-        final current = currentReadings[nozzle.id]!;
-        final returned = tankReturns[nozzle.id] ?? 0;
+        final current = currentReadings[nozzle.id];
+        if (current == null || current < 0) {
+          throw ArgumentError('قراءة غير صالحة للمسدس ${nozzle.title}');
+        }
+        final returned = tankReturns[nozzle.id] ?? 0.0;
+        if (returned < 0) {
+          throw ArgumentError('المرتجع غير صالح للمسدس ${nozzle.title}');
+        }
         final prev = nozzle.previousReading;
+        if (prev != null) {
+          if (current < prev) {
+            throw ArgumentError('القراءة الحالية أقل من السابقة للمسدس ${nozzle.title}');
+          }
+          if (returned > current - prev) {
+            throw ArgumentError('المرتجع يتجاوز فرق القراءة للمسدس ${nozzle.title}');
+          }
+        }
         final netLiters = prev == null ? 0.0 : (current - prev - returned).clamp(0.0, double.infinity);
         final amount = netLiters * nozzle.pricePerLiter;
 
@@ -923,9 +944,16 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
       ),
     );
     if (confirmed != true) return;
-    await StationDatabase.instance.deleteShift(shift.id);
-    if (!mounted) return;
-    _reload();
+    try {
+      await StationDatabase.instance.deleteShift(shift.id);
+      if (!mounted) return;
+      _reload();
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('تعذر حذف الوردية')),
+      );
+    }
   }
 
   Future<void> _openDetails(ShiftSummary shift) async {
