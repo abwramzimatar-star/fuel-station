@@ -900,11 +900,18 @@ class ShiftsHistoryTab extends StatefulWidget {
 
 class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
   late Future<List<ShiftSummary>> _shiftsFuture;
+  final TextEditingController _searchController = TextEditingController();
 
   @override
   void initState() {
     super.initState();
     _shiftsFuture = StationDatabase.instance.getShifts();
+  }
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
   }
 
   void _reload() {
@@ -1039,12 +1046,75 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
           if (snapshot.connectionState != ConnectionState.done) {
             return const Center(child: CircularProgressIndicator());
           }
+          if (snapshot.hasError) {
+            return Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('تعذر تحميل سجل الورديات'),
+                  const SizedBox(height: 8),
+                  FilledButton.icon(
+                    onPressed: _reload,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('إعادة المحاولة'),
+                  ),
+                ],
+              ),
+            );
+          }
           final shifts = snapshot.data ?? [];
           if (shifts.isEmpty) {
             return const Center(child: Text('لا توجد ورديات مغلقة بعد'));
           }
+          final query = _searchController.text.trim().toLowerCase();
+          final filteredShifts = shifts.where((shift) {
+            return query.isEmpty ||
+                shift.workerName.toLowerCase().contains(query) ||
+                shift.id.toString().contains(query) ||
+                shift.openedAt.toLowerCase().contains(query);
+          }).toList();
+          final filteredLiters = filteredShifts.fold<double>(
+            0,
+            (total, shift) => total + shift.totalLiters,
+          );
+          final filteredSales = filteredShifts.fold<double>(
+            0,
+            (total, shift) => total + shift.totalAmount,
+          );
           return Column(
             children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                child: TextField(
+                  controller: _searchController,
+                  decoration: InputDecoration(
+                    labelText: 'بحث باسم العامل أو رقم الوردية أو التاريخ',
+                    prefixIcon: const Icon(Icons.search),
+                    suffixIcon: _searchController.text.isEmpty
+                        ? null
+                        : IconButton(
+                            onPressed: () {
+                              _searchController.clear();
+                              setState(() {});
+                            },
+                            icon: const Icon(Icons.clear),
+                          ),
+                    border: const OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  onChanged: (_) => setState(() {}),
+                ),
+              ),
+              Card(
+                margin: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                child: ListTile(
+                  leading: const Icon(Icons.analytics_outlined),
+                  title: Text('الورديات: ${filteredShifts.length}'),
+                  subtitle: Text(
+                    'اللترات: ${filteredLiters.toStringAsFixed(2)} | المبيعات: ${filteredSales.toStringAsFixed(2)}',
+                  ),
+                ),
+              ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
                 child: SizedBox(
@@ -1057,39 +1127,41 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
                 ),
               ),
               Expanded(
-                child: ListView.builder(
-                  padding: const EdgeInsets.all(16),
-                  itemCount: shifts.length,
-                  itemBuilder: (context, index) {
-                    final s = shifts[index];
-                    return Card(
-                      margin: const EdgeInsets.only(bottom: 10),
-                      child: ListTile(
-                        onTap: () => _openDetails(s),
-                        title: Text('وردية #${s.id} - ${s.workerName}'),
-                        subtitle: Text(
-                          'اللترات: ${s.totalLiters.toStringAsFixed(1)} | المبيعات: ${s.totalAmount.toStringAsFixed(2)} | آجل: ${s.creditSales.toStringAsFixed(2)} | مصروفات: ${s.expenses.toStringAsFixed(2)}',
-                        ),
-                        trailing: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(
-                              '${s.variance >= 0 ? '+' : ''}${s.variance.toStringAsFixed(2)}',
-                              style: TextStyle(
-                                fontWeight: FontWeight.bold,
-                                color: s.variance < 0 ? Colors.red : Colors.green.shade800,
+                child: filteredShifts.isEmpty
+                    ? const Center(child: Text('لا توجد نتائج مطابقة للبحث'))
+                    : ListView.builder(
+                        padding: const EdgeInsets.all(16),
+                        itemCount: filteredShifts.length,
+                        itemBuilder: (context, index) {
+                          final s = filteredShifts[index];
+                          return Card(
+                            margin: const EdgeInsets.only(bottom: 10),
+                            child: ListTile(
+                              onTap: () => _openDetails(s),
+                              title: Text('وردية #${s.id} - ${s.workerName}'),
+                              subtitle: Text(
+                                'اللترات: ${s.totalLiters.toStringAsFixed(1)} | المبيعات: ${s.totalAmount.toStringAsFixed(2)} | آجل: ${s.creditSales.toStringAsFixed(2)} | مصروفات: ${s.expenses.toStringAsFixed(2)}',
+                              ),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    '${s.variance >= 0 ? '+' : ''}${s.variance.toStringAsFixed(2)}',
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      color: s.variance < 0 ? Colors.red : Colors.green.shade800,
+                                    ),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(Icons.delete_outline),
+                                    onPressed: () => _deleteShift(s),
+                                  ),
+                                ],
                               ),
                             ),
-                            IconButton(
-                              icon: const Icon(Icons.delete_outline),
-                              onPressed: () => _deleteShift(s),
-                            ),
-                          ],
-                        ),
+                          );
+                        },
                       ),
-                    );
-                  },
-                ),
               ),
             ],
           );
