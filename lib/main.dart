@@ -115,6 +115,72 @@ class StockMovement {
   });
 }
 
+class LedgerAccount {
+  final int id;
+  final String name;
+  final String type;
+  final double balance;
+
+  const LedgerAccount({
+    required this.id,
+    required this.name,
+    required this.type,
+    required this.balance,
+  });
+}
+
+class LedgerTransaction {
+  final int id;
+  final String entryType;
+  final double amount;
+  final String memo;
+  final String createdAt;
+
+  const LedgerTransaction({
+    required this.id,
+    required this.entryType,
+    required this.amount,
+    required this.memo,
+    required this.createdAt,
+  });
+}
+
+class ExpenseEntry {
+  final String category;
+  final double amount;
+  final String memo;
+  final String createdAt;
+
+  const ExpenseEntry({
+    required this.category,
+    required this.amount,
+    required this.memo,
+    required this.createdAt,
+  });
+}
+
+class AccountingSummary {
+  final double sales;
+  final double creditSales;
+  final double purchases;
+  final double expenses;
+  final double receipts;
+  final double payments;
+  final double receivables;
+  final double payables;
+
+  const AccountingSummary({
+    required this.sales,
+    required this.creditSales,
+    required this.purchases,
+    required this.expenses,
+    required this.receipts,
+    required this.payments,
+    required this.receivables,
+    required this.payables,
+  });
+}
+
 class StationDatabase {
   StationDatabase._();
   static final StationDatabase instance = StationDatabase._();
@@ -135,13 +201,14 @@ class StationDatabase {
     final dbPath = p.join(await getDatabasesPath(), 'fuel_station.db');
     return openDatabase(
       dbPath,
-      version: 4,
+      version: 5,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
       onCreate: (db, version) async {
         await _createTables(db);
         await _createInventoryTables(db);
+        await _createLedgerTables(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -172,6 +239,10 @@ class StationDatabase {
         }
         if (oldVersion < 4) {
           await _createInventoryTables(db);
+        }
+        if (oldVersion < 5) {
+          await _createLedgerTables(db);
+          await _backfillLedger(db);
         }
       },
     );
@@ -208,6 +279,347 @@ class StationDatabase {
     ''');
     await db.execute(
       'CREATE INDEX IF NOT EXISTS idx_inventory_movements_fuel_type ON inventory_movements (fuel_type)',
+    );
+  }
+
+  Future<void> _createLedgerTables(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS ledger_accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        type TEXT NOT NULL CHECK (type IN ('customer', 'supplier')),
+        created_at TEXT NOT NULL,
+        UNIQUE (type, name)
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS ledger_transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL,
+        entry_type TEXT NOT NULL CHECK (
+          entry_type IN ('opening', 'credit_sale', 'receipt', 'purchase', 'payment')
+        ),
+        amount REAL NOT NULL CHECK (amount > 0),
+        memo TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        shift_id INTEGER,
+        purchase_id INTEGER,
+        FOREIGN KEY (account_id) REFERENCES ledger_accounts (id) ON DELETE RESTRICT,
+        FOREIGN KEY (shift_id) REFERENCES shift_closures (id) ON DELETE CASCADE,
+        FOREIGN KEY (purchase_id) REFERENCES fuel_purchases (id) ON DELETE RESTRICT
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS expense_entries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        category TEXT NOT NULL,
+        amount REAL NOT NULL CHECK (amount > 0),
+        memo TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        shift_id INTEGER,
+        FOREIGN KEY (shift_id) REFERENCES shift_closures (id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_ledger_transactions_account ON ledger_transactions (account_id, id DESC)',
+    );
+  }
+
+  Future<void> _backfillLedger(DatabaseExecutor db) async {
+    final purchases = await db.query('fuel_purchases', orderBy: 'id ASC');
+    for (final purchase in purchases) {
+      final name = (purchase['supplier'] as String).trim();
+      final accountId = await _ensureLedgerAccount(
+        db,
+        name: name,
+        type: 'supplier',
+      );
+      await db.insert('ledger_transactions', {
+        'account_id': accountId,
+        'entry_type': 'purchase',
+        'amount': purchase['total_cost'],
+        'memo': 'فاتورة شراء وقود #${purchase['id']}',
+        'created_at': purchase['created_at'],
+        'purchase_id': purchase['id'],
+      });
+    }
+    final shifts = await db.query(
+      'shift_closures',
+      columns: ['id', 'credit_sales', 'closed_at'],
+      where: 'credit_sales > 0',
+      orderBy: 'id ASC',
+    );
+    if (shifts.isNotEmpty) {
+      final accountId = await _ensureLedgerAccount(
+        db,
+        name: 'مبيعات آجلة الورديات',
+        type: 'customer',
+      );
+      for (final shift in shifts) {
+        await db.insert('ledger_transactions', {
+          'account_id': accountId,
+          'entry_type': 'credit_sale',
+          'amount': shift['credit_sales'],
+          'memo': 'مبيعات آجلة للوردية #${shift['id']}',
+          'created_at': shift['closed_at'],
+          'shift_id': shift['id'],
+        });
+      }
+    }
+    for (final shift in await db.query(
+      'shift_closures',
+      columns: ['id', 'expenses', 'closed_at'],
+      where: 'expenses > 0',
+      orderBy: 'id ASC',
+    )) {
+      await db.insert('expense_entries', {
+        'category': 'مصروفات الوردية',
+        'amount': shift['expenses'],
+        'memo': 'مصروفات الوردية #${shift['id']}',
+        'created_at': shift['closed_at'],
+        'shift_id': shift['id'],
+      });
+    }
+  }
+
+  Future<int> _ensureLedgerAccount(
+    DatabaseExecutor db, {
+    required String name,
+    required String type,
+  }) async {
+    final cleanName = name.trim();
+    if (cleanName.isEmpty || !{'customer', 'supplier'}.contains(type)) {
+      throw ArgumentError('اسم الحساب أو نوعه غير صالح');
+    }
+    final existing = await db.query(
+      'ledger_accounts',
+      columns: ['id'],
+      where: 'name = ? AND type = ?',
+      whereArgs: [cleanName, type],
+      limit: 1,
+    );
+    if (existing.isNotEmpty) return existing.first['id'] as int;
+    return db.insert('ledger_accounts', {
+      'name': cleanName,
+      'type': type,
+      'created_at': DateTime.now().toIso8601String(),
+    });
+  }
+
+  Future<int> addLedgerAccount({
+    required String name,
+    required String type,
+    double openingBalance = 0,
+  }) async {
+    if (name.trim().isEmpty ||
+        !{'customer', 'supplier'}.contains(type) ||
+        !openingBalance.isFinite ||
+        openingBalance < 0) {
+      throw ArgumentError('بيانات الحساب أو رصيده الافتتاحي غير صالحة');
+    }
+    final db = await database;
+    return db.transaction((txn) async {
+      final existing = await txn.query(
+        'ledger_accounts',
+        columns: ['id'],
+        where: 'name = ? AND type = ?',
+        whereArgs: [name.trim(), type],
+        limit: 1,
+      );
+      if (existing.isNotEmpty) {
+        throw StateError('يوجد حساب بهذا الاسم مسبقاً');
+      }
+      final id = await _ensureLedgerAccount(txn, name: name, type: type);
+      if (openingBalance > 0) {
+        await txn.insert('ledger_transactions', {
+          'account_id': id,
+          'entry_type': 'opening',
+          'amount': openingBalance,
+          'memo': 'رصيد افتتاحي',
+          'created_at': DateTime.now().toIso8601String(),
+        });
+      }
+      return id;
+    });
+  }
+
+  Future<List<LedgerAccount>> getLedgerAccounts({String? type}) async {
+    final db = await database;
+    final rows = await db.rawQuery(
+      '''
+      SELECT a.id, a.name, a.type,
+        COALESCE(SUM(
+          CASE
+            WHEN a.type = 'customer' AND t.entry_type IN ('opening', 'credit_sale') THEN t.amount
+            WHEN a.type = 'customer' AND t.entry_type = 'receipt' THEN -t.amount
+            WHEN a.type = 'supplier' AND t.entry_type IN ('opening', 'purchase') THEN t.amount
+            WHEN a.type = 'supplier' AND t.entry_type = 'payment' THEN -t.amount
+            ELSE 0
+          END
+        ), 0) AS balance
+      FROM ledger_accounts a
+      LEFT JOIN ledger_transactions t ON t.account_id = a.id
+      ${type == null ? '' : 'WHERE a.type = ?'}
+      GROUP BY a.id
+      ORDER BY a.type, a.name COLLATE NOCASE
+      ''',
+      type == null ? null : [type],
+    );
+    return rows
+        .map(
+          (row) => LedgerAccount(
+            id: row['id'] as int,
+            name: row['name'] as String,
+            type: row['type'] as String,
+            balance: (row['balance'] as num).toDouble(),
+          ),
+        )
+        .toList();
+  }
+
+  Future<List<LedgerTransaction>> getLedgerTransactions(int accountId) async {
+    final db = await database;
+    final rows = await db.query(
+      'ledger_transactions',
+      where: 'account_id = ?',
+      whereArgs: [accountId],
+      orderBy: 'id DESC',
+      limit: 100,
+    );
+    return rows
+        .map(
+          (row) => LedgerTransaction(
+            id: row['id'] as int,
+            entryType: row['entry_type'] as String,
+            amount: (row['amount'] as num).toDouble(),
+            memo: row['memo'] as String,
+            createdAt: row['created_at'] as String,
+          ),
+        )
+        .toList();
+  }
+
+  Future<void> addLedgerTransaction({
+    required int accountId,
+    required String entryType,
+    required double amount,
+    required String memo,
+  }) async {
+    if (!amount.isFinite || amount <= 0) {
+      throw ArgumentError('المبلغ يجب أن يكون أكبر من صفر');
+    }
+    final db = await database;
+    await db.transaction((txn) async {
+      final account = await txn.query(
+        'ledger_accounts',
+        columns: ['type'],
+        where: 'id = ?',
+        whereArgs: [accountId],
+        limit: 1,
+      );
+      if (account.isEmpty) throw StateError('الحساب غير موجود');
+      final type = account.first['type'] as String;
+      final validEntry = type == 'customer'
+          ? {'credit_sale', 'receipt'}.contains(entryType)
+          : {'purchase', 'payment'}.contains(entryType);
+      if (!validEntry) throw ArgumentError('نوع الحركة لا يطابق الحساب');
+
+      if (entryType == 'receipt' || entryType == 'payment') {
+        final balanceRows = await txn.rawQuery(
+          '''
+          SELECT COALESCE(SUM(
+            CASE WHEN entry_type IN ('opening', 'credit_sale', 'purchase')
+                 THEN amount ELSE -amount END
+          ), 0) AS balance
+          FROM ledger_transactions WHERE account_id = ?
+          ''',
+          [accountId],
+        );
+        final balance = (balanceRows.first['balance'] as num).toDouble();
+        if (amount > balance) {
+          throw ArgumentError('المبلغ أكبر من الرصيد المستحق');
+        }
+      }
+
+      await txn.insert('ledger_transactions', {
+        'account_id': accountId,
+        'entry_type': entryType,
+        'amount': amount,
+        'memo': memo.trim(),
+        'created_at': DateTime.now().toIso8601String(),
+      });
+    });
+  }
+
+  Future<void> addExpense({
+    required String category,
+    required double amount,
+    required String memo,
+  }) async {
+    if (category.trim().isEmpty || !amount.isFinite || amount <= 0) {
+      throw ArgumentError('تصنيف المصروف والمبلغ مطلوبان');
+    }
+    final db = await database;
+    await db.insert('expense_entries', {
+      'category': category.trim(),
+      'amount': amount,
+      'memo': memo.trim(),
+      'created_at': DateTime.now().toIso8601String(),
+    });
+  }
+
+  Future<List<ExpenseEntry>> getRecentExpenses() async {
+    final db = await database;
+    final rows = await db.query('expense_entries', orderBy: 'id DESC', limit: 50);
+    return rows
+        .map(
+          (row) => ExpenseEntry(
+            category: row['category'] as String,
+            amount: (row['amount'] as num).toDouble(),
+            memo: row['memo'] as String,
+            createdAt: row['created_at'] as String,
+          ),
+        )
+        .toList();
+  }
+
+  Future<AccountingSummary> getAccountingSummary() async {
+    final db = await database;
+    final shiftRows = await db.rawQuery('''
+      SELECT COALESCE(SUM(total_amount), 0) AS sales,
+             COALESCE(SUM(credit_sales), 0) AS credit_sales,
+             0 AS expenses
+      FROM shift_closures
+    ''');
+    final expenseRows = await db.rawQuery(
+      'SELECT COALESCE(SUM(amount), 0) AS expenses FROM expense_entries',
+    );
+    final ledgerRows = await db.rawQuery('''
+      SELECT
+        COALESCE(SUM(CASE WHEN t.entry_type = 'purchase' THEN t.amount ELSE 0 END), 0) AS purchases,
+        COALESCE(SUM(CASE WHEN t.entry_type = 'credit_sale' AND t.shift_id IS NULL THEN t.amount ELSE 0 END), 0) AS manual_credit_sales,
+        COALESCE(SUM(CASE WHEN t.entry_type = 'receipt' THEN t.amount ELSE 0 END), 0) AS receipts,
+        COALESCE(SUM(CASE WHEN t.entry_type = 'payment' THEN t.amount ELSE 0 END), 0) AS payments,
+        COALESCE(SUM(CASE WHEN a.type = 'customer' AND t.entry_type IN ('opening', 'credit_sale') THEN t.amount
+                           WHEN a.type = 'customer' AND t.entry_type = 'receipt' THEN -t.amount ELSE 0 END), 0) AS receivables,
+        COALESCE(SUM(CASE WHEN a.type = 'supplier' AND t.entry_type IN ('opening', 'purchase') THEN t.amount
+                           WHEN a.type = 'supplier' AND t.entry_type = 'payment' THEN -t.amount ELSE 0 END), 0) AS payables
+      FROM ledger_transactions t
+      JOIN ledger_accounts a ON a.id = t.account_id
+    ''');
+    final shifts = shiftRows.first;
+    final ledger = ledgerRows.first;
+    return AccountingSummary(
+      sales: (shifts['sales'] as num).toDouble() +
+          (ledger['manual_credit_sales'] as num).toDouble(),
+      creditSales: (shifts['credit_sales'] as num).toDouble() +
+          (ledger['manual_credit_sales'] as num).toDouble(),
+      purchases: (ledger['purchases'] as num).toDouble(),
+      expenses: (expenseRows.first['expenses'] as num).toDouble(),
+      receipts: (ledger['receipts'] as num).toDouble(),
+      payments: (ledger['payments'] as num).toDouble(),
+      receivables: (ledger['receivables'] as num).toDouble(),
+      payables: (ledger['payables'] as num).toDouble(),
     );
   }
 
@@ -310,6 +722,7 @@ class StationDatabase {
     required String fuelType,
     required double liters,
     required double unitCost,
+    double paidAmount = 0,
   }) async {
     if (supplier.trim().isEmpty || fuelType.trim().isEmpty) {
       throw ArgumentError('يجب إدخال المورد ونوع الوقود');
@@ -319,6 +732,9 @@ class StationDatabase {
         liters <= 0 ||
         !unitCost.isFinite ||
         unitCost < 0 ||
+        !paidAmount.isFinite ||
+        paidAmount < 0 ||
+        paidAmount > totalCost ||
         !totalCost.isFinite) {
       throw ArgumentError('كمية الشراء أو سعر اللتر غير صالح');
     }
@@ -344,6 +760,29 @@ class StationDatabase {
         'created_at': createdAt,
         'purchase_id': purchaseId,
       });
+      final supplierId = await _ensureLedgerAccount(
+        txn,
+        name: supplier,
+        type: 'supplier',
+      );
+      await txn.insert('ledger_transactions', {
+        'account_id': supplierId,
+        'entry_type': 'purchase',
+        'amount': totalCost,
+        'memo': 'فاتورة شراء وقود${invoiceNumber.trim().isEmpty ? '' : ' #${invoiceNumber.trim()}'}',
+        'created_at': createdAt,
+        'purchase_id': purchaseId,
+      });
+      if (paidAmount > 0) {
+        await txn.insert('ledger_transactions', {
+          'account_id': supplierId,
+          'entry_type': 'payment',
+          'amount': paidAmount,
+          'memo': 'دفعة عند تسجيل فاتورة الوقود',
+          'created_at': createdAt,
+          'purchase_id': purchaseId,
+        });
+      }
     });
   }
 
@@ -436,6 +875,7 @@ class StationDatabase {
 
   Future<void> closeShiftAndCarryForward({
     required String workerName,
+    required String creditCustomerName,
     required String openedAt,
     required Map<int, double> currentReadings,
     required Map<int, double> tankReturns,
@@ -526,6 +966,9 @@ class StationDatabase {
       }
 
       final expectedCash = (totalAmount - creditSales - expenses).clamp(0.0, double.infinity);
+      if (creditSales + expenses > totalAmount) {
+        throw ArgumentError('الآجل والمصروفات يتجاوزان إجمالي مبيعات الوردية');
+      }
       final variance = cashCollected - expectedCash;
       if (!expectedCash.isFinite || !variance.isFinite) {
         throw ArgumentError('تسوية الوردية خارج النطاق الصحيح');
@@ -543,6 +986,24 @@ class StationDatabase {
         'variance': variance,
       });
 
+      if (creditSales > 0) {
+        final accountId = await _ensureLedgerAccount(
+          txn,
+          name: creditCustomerName.trim().isEmpty
+              ? 'مبيعات آجلة الورديات'
+              : creditCustomerName,
+          type: 'customer',
+        );
+        await txn.insert('ledger_transactions', {
+          'account_id': accountId,
+          'entry_type': 'credit_sale',
+          'amount': creditSales,
+          'memo': 'مبيعات آجلة للوردية #$shiftId',
+          'created_at': DateTime.now().toIso8601String(),
+          'shift_id': shiftId,
+        });
+      }
+
       for (final entry in salesByFuelType.entries) {
         final liters = entry.value[0];
         final amount = entry.value[1];
@@ -553,6 +1014,16 @@ class StationDatabase {
           'liters': -liters,
           'unit_cost': amount / liters,
           'amount': amount,
+          'created_at': DateTime.now().toIso8601String(),
+          'shift_id': shiftId,
+        });
+      }
+
+      if (expenses > 0) {
+        await txn.insert('expense_entries', {
+          'category': 'مصروفات الوردية',
+          'amount': expenses,
+          'memo': 'مصروفات الوردية #$shiftId',
           'created_at': DateTime.now().toIso8601String(),
           'shift_id': shiftId,
         });
@@ -653,16 +1124,28 @@ class _MainShellScreenState extends State<MainShellScreen> {
   final _openShiftKey = GlobalKey<_OpenShiftTabState>();
   final _historyKey = GlobalKey<_ShiftsHistoryTabState>();
   final _inventoryKey = GlobalKey<_InventoryTabState>();
+  final _accountsKey = GlobalKey<_AccountsTabState>();
 
   void _notifyShiftClosed() {
     _historyKey.currentState?._reload();
     _inventoryKey.currentState?._loadInventory();
+    _accountsKey.currentState?._loadAccounts();
     _openShiftKey.currentState?.startNextShift();
   }
 
   void _notifyNozzlesUpdated() {
     _openShiftKey.currentState?.reloadNozzles();
     _inventoryKey.currentState?._loadInventory();
+  }
+
+  void _notifyShiftDeleted() {
+    _openShiftKey.currentState?.reloadNozzles();
+    _inventoryKey.currentState?._loadInventory();
+    _accountsKey.currentState?._loadAccounts();
+  }
+
+  void _notifyAccountingUpdated() {
+    _accountsKey.currentState?._loadAccounts();
   }
 
   @override
@@ -674,11 +1157,16 @@ class _MainShellScreenState extends State<MainShellScreen> {
       ),
       ShiftsHistoryTab(
         key: _historyKey,
+        onShiftDeleted: _notifyShiftDeleted,
       ),
       NozzlesManagerTab(
         onNozzlesUpdated: _notifyNozzlesUpdated,
       ),
-      InventoryTab(key: _inventoryKey),
+      InventoryTab(
+        key: _inventoryKey,
+        onAccountingUpdated: _notifyAccountingUpdated,
+      ),
+      AccountsTab(key: _accountsKey),
     ];
 
     return Directionality(
@@ -696,6 +1184,7 @@ class _MainShellScreenState extends State<MainShellScreen> {
             NavigationDestination(icon: Icon(Icons.history), label: 'السجل'),
             NavigationDestination(icon: Icon(Icons.tune), label: 'المسدسات'),
             NavigationDestination(icon: Icon(Icons.inventory_2_outlined), label: 'المخزون'),
+            NavigationDestination(icon: Icon(Icons.account_balance_wallet_outlined), label: 'الحسابات'),
           ],
         ),
       ),
@@ -718,6 +1207,8 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
   final Map<int, TextEditingController> _returnControllers = {};
   final TextEditingController _workerController = TextEditingController(text: 'عامل الوردية');
   final TextEditingController _creditController = TextEditingController();
+  final TextEditingController _creditCustomerController =
+      TextEditingController(text: 'مبيعات آجلة الورديات');
   final TextEditingController _expensesController = TextEditingController();
   final TextEditingController _cashController = TextEditingController();
   bool _loading = true;
@@ -798,6 +1289,7 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
     _setShiftStartedAt();
     _workerController.text = 'عامل الوردية';
     _creditController.clear();
+    _creditCustomerController.text = 'مبيعات آجلة الورديات';
     _expensesController.clear();
     _cashController.clear();
     _loadNozzles(preserveReadings: false);
@@ -813,6 +1305,7 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
     }
     _workerController.dispose();
     _creditController.dispose();
+    _creditCustomerController.dispose();
     _expensesController.dispose();
     _cashController.dispose();
     super.dispose();
@@ -899,6 +1392,7 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
     if (!_totalAmount.isFinite || !_expectedCash.isFinite || !_variance.isFinite) {
       return false;
     }
+    if (_creditSales + _expenses > _totalAmount) return false;
 
     for (final nozzle in _nozzles) {
       final currentText = _currentControllers[nozzle.id]?.text.trim() ?? '';
@@ -977,6 +1471,7 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
     try {
       await StationDatabase.instance.closeShiftAndCarryForward(
         workerName: worker,
+        creditCustomerName: _creditCustomerController.text,
         openedAt: _shiftStartedAt,
         currentReadings: currentReadings,
         tankReturns: tankReturns,
@@ -1083,6 +1578,16 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                                     ),
                                     Text('${nozzle.fuelType} - ${nozzle.pricePerLiter.toStringAsFixed(2)} للتر'),
                                   ],
+                                ),
+                                const SizedBox(height: 8),
+                                TextField(
+                                  controller: _creditCustomerController,
+                                  decoration: const InputDecoration(
+                                    labelText: 'حساب العميل للآجل',
+                                    helperText: 'يسجل الآجل في كشف هذا العميل',
+                                    border: OutlineInputBorder(),
+                                    isDense: true,
+                                  ),
                                 ),
                                 const SizedBox(height: 8),
                                 Row(
@@ -1247,7 +1752,9 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
 }
 
 class ShiftsHistoryTab extends StatefulWidget {
-  const ShiftsHistoryTab({super.key});
+  final VoidCallback onShiftDeleted;
+
+  const ShiftsHistoryTab({super.key, required this.onShiftDeleted});
 
   @override
   State<ShiftsHistoryTab> createState() => _ShiftsHistoryTabState();
@@ -1336,6 +1843,7 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
       await StationDatabase.instance.deleteShift(shift.id);
       if (!mounted) return;
       _reload();
+      widget.onShiftDeleted();
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1637,7 +2145,9 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
 }
 
 class InventoryTab extends StatefulWidget {
-  const InventoryTab({super.key});
+  final VoidCallback onAccountingUpdated;
+
+  const InventoryTab({super.key, required this.onAccountingUpdated});
 
   @override
   State<InventoryTab> createState() => _InventoryTabState();
@@ -1699,6 +2209,7 @@ class _InventoryTabState extends State<InventoryTab> {
     final invoiceController = TextEditingController();
     final litersController = TextEditingController();
     final costController = TextEditingController();
+    final paidController = TextEditingController(text: '0');
     var selectedFuel = _fuelTypes.first;
     try {
       final confirmed = await showDialog<bool>(
@@ -1765,6 +2276,24 @@ class _InventoryTabState extends State<InventoryTab> {
                           return null;
                         },
                       ),
+                    if (!openingStock)
+                      TextFormField(
+                        controller: paidController,
+                        keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                        decoration: const InputDecoration(labelText: 'المدفوع الآن'),
+                        validator: (value) {
+                          final paid = double.tryParse(value?.trim() ?? '');
+                          final liters = double.tryParse(litersController.text.trim());
+                          final cost = double.tryParse(costController.text.trim());
+                          if (paid == null || !paid.isFinite || paid < 0) {
+                            return 'أدخل مبلغاً صحيحاً غير سالب';
+                          }
+                          if (liters != null && cost != null && paid > liters * cost) {
+                            return 'المدفوع أكبر من إجمالي الفاتورة';
+                          }
+                          return null;
+                        },
+                      ),
                   ],
                 ),
               ),
@@ -1801,6 +2330,7 @@ class _InventoryTabState extends State<InventoryTab> {
           fuelType: selectedFuel,
           liters: liters,
           unitCost: double.parse(costController.text.trim()),
+          paidAmount: double.parse(paidController.text.trim()),
         );
       }
       if (!mounted) return;
@@ -1812,6 +2342,7 @@ class _InventoryTabState extends State<InventoryTab> {
         ),
       );
       await _loadInventory();
+      if (!openingStock) widget.onAccountingUpdated();
     } catch (error) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1822,6 +2353,7 @@ class _InventoryTabState extends State<InventoryTab> {
       invoiceController.dispose();
       litersController.dispose();
       costController.dispose();
+      paidController.dispose();
     }
   }
 
@@ -1962,6 +2494,538 @@ class _InventoryTabState extends State<InventoryTab> {
                           ),
                         );
                       }),
+                    ],
+                  ),
+                ),
+    );
+  }
+}
+
+class AccountsTab extends StatefulWidget {
+  const AccountsTab({super.key});
+
+  @override
+  State<AccountsTab> createState() => _AccountsTabState();
+}
+
+class _AccountsTabState extends State<AccountsTab> {
+  List<LedgerAccount> _accounts = [];
+  List<ExpenseEntry> _expenses = [];
+  AccountingSummary? _summary;
+  bool _loading = true;
+  String? _loadError;
+  String _filter = 'all';
+
+  @override
+  void initState() {
+    super.initState();
+    _loadAccounts();
+  }
+
+  Future<void> _loadAccounts() async {
+    setState(() {
+      _loading = true;
+      _loadError = null;
+    });
+    try {
+      final accounts = await StationDatabase.instance.getLedgerAccounts(
+        type: _filter == 'all' ? null : _filter,
+      );
+      final summary = await StationDatabase.instance.getAccountingSummary();
+      final expenses = await StationDatabase.instance.getRecentExpenses();
+      if (!mounted) return;
+      setState(() {
+        _accounts = accounts;
+        _summary = summary;
+        _expenses = expenses;
+        _loading = false;
+      });
+    } catch (error) {
+      debugPrint('Failed to load accounting ledger: $error');
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _loadError = 'تعذر تحميل الحسابات والتقارير. حاول التحديث.';
+      });
+    }
+  }
+
+  Future<void> _addAccount() async {
+    final formKey = GlobalKey<FormState>();
+    final nameController = TextEditingController();
+    final balanceController = TextEditingController(text: '0');
+    var type = 'customer';
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: const Text('إضافة حساب عميل أو مورد'),
+            content: Form(
+              key: formKey,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  DropdownButtonFormField<String>(
+                    value: type,
+                    decoration: const InputDecoration(labelText: 'نوع الحساب'),
+                    items: const [
+                      DropdownMenuItem(value: 'customer', child: Text('عميل - مستحق لنا')),
+                      DropdownMenuItem(value: 'supplier', child: Text('مورد - مستحق له')),
+                    ],
+                    onChanged: (value) {
+                      if (value != null) setDialogState(() => type = value);
+                    },
+                  ),
+                  TextFormField(
+                    controller: nameController,
+                    decoration: const InputDecoration(labelText: 'الاسم'),
+                    validator: (value) =>
+                        value == null || value.trim().isEmpty ? 'أدخل الاسم' : null,
+                  ),
+                  TextFormField(
+                    controller: balanceController,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(labelText: 'الرصيد الافتتاحي المستحق'),
+                    validator: (value) {
+                      final balance = double.tryParse(value?.trim() ?? '');
+                      if (balance == null || !balance.isFinite || balance < 0) {
+                        return 'أدخل رصيداً صحيحاً غير سالب';
+                      }
+                      return null;
+                    },
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, false),
+                child: const Text('إلغاء'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  if (formKey.currentState!.validate()) {
+                    Navigator.pop(dialogContext, true);
+                  }
+                },
+                child: const Text('حفظ'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (confirmed != true) return;
+      await StationDatabase.instance.addLedgerAccount(
+        name: nameController.text,
+        type: type,
+        openingBalance: double.parse(balanceController.text.trim()),
+      );
+      await _loadAccounts();
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('تعذر إضافة الحساب: $error')),
+      );
+    } finally {
+      nameController.dispose();
+      balanceController.dispose();
+    }
+  }
+
+  Future<void> _addTransaction(LedgerAccount account) async {
+    final formKey = GlobalKey<FormState>();
+    final amountController = TextEditingController();
+    final memoController = TextEditingController();
+    var entryType = account.type == 'customer' ? 'credit_sale' : 'payment';
+    final options = account.type == 'customer'
+        ? const [
+            DropdownMenuItem(value: 'credit_sale', child: Text('بيع آجل - زيادة المديونية')),
+            DropdownMenuItem(value: 'receipt', child: Text('تحصيل من العميل')),
+          ]
+        : const [
+            DropdownMenuItem(value: 'payment', child: Text('سداد للمورد')),
+          ];
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: Text('حركة حساب: ${account.name}'),
+            content: Form(
+              key: formKey,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  DropdownButtonFormField<String>(
+                    value: entryType,
+                    decoration: const InputDecoration(labelText: 'نوع الحركة'),
+                    items: options,
+                    onChanged: (value) {
+                      if (value != null) setDialogState(() => entryType = value);
+                    },
+                  ),
+                  TextFormField(
+                    controller: amountController,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(labelText: 'المبلغ'),
+                    validator: (value) {
+                      final amount = double.tryParse(value?.trim() ?? '');
+                      if (amount == null || !amount.isFinite || amount <= 0) {
+                        return 'أدخل مبلغاً أكبر من صفر';
+                      }
+                      if ((entryType == 'receipt' || entryType == 'payment') &&
+                          amount > account.balance) {
+                        return 'المبلغ أكبر من الرصيد المستحق';
+                      }
+                      return null;
+                    },
+                  ),
+                  TextFormField(
+                    controller: memoController,
+                    decoration: const InputDecoration(labelText: 'البيان (اختياري)'),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, false),
+                child: const Text('إلغاء'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  if (formKey.currentState!.validate()) {
+                    Navigator.pop(dialogContext, true);
+                  }
+                },
+                child: const Text('حفظ الحركة'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (confirmed != true) return;
+      await StationDatabase.instance.addLedgerTransaction(
+        accountId: account.id,
+        entryType: entryType,
+        amount: double.parse(amountController.text.trim()),
+        memo: memoController.text,
+      );
+      await _loadAccounts();
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('تعذر حفظ الحركة: $error')),
+      );
+    } finally {
+      amountController.dispose();
+      memoController.dispose();
+    }
+  }
+
+  Future<void> _addExpense() async {
+    final formKey = GlobalKey<FormState>();
+    final categoryController = TextEditingController();
+    final amountController = TextEditingController();
+    final memoController = TextEditingController();
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('تسجيل مصروف'),
+          content: Form(
+            key: formKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextFormField(
+                  controller: categoryController,
+                  decoration: const InputDecoration(labelText: 'تصنيف المصروف'),
+                  validator: (value) =>
+                      value == null || value.trim().isEmpty ? 'أدخل التصنيف' : null,
+                ),
+                TextFormField(
+                  controller: amountController,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  decoration: const InputDecoration(labelText: 'المبلغ'),
+                  validator: (value) {
+                    final amount = double.tryParse(value?.trim() ?? '');
+                    if (amount == null || !amount.isFinite || amount <= 0) {
+                      return 'أدخل مبلغاً أكبر من صفر';
+                    }
+                    return null;
+                  },
+                ),
+                TextFormField(
+                  controller: memoController,
+                  decoration: const InputDecoration(labelText: 'البيان (اختياري)'),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('إلغاء'),
+            ),
+            FilledButton(
+              onPressed: () {
+                if (formKey.currentState!.validate()) {
+                  Navigator.pop(dialogContext, true);
+                }
+              },
+              child: const Text('حفظ المصروف'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+      await StationDatabase.instance.addExpense(
+        category: categoryController.text,
+        amount: double.parse(amountController.text.trim()),
+        memo: memoController.text,
+      );
+      await _loadAccounts();
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('تعذر تسجيل المصروف: $error')),
+      );
+    } finally {
+      categoryController.dispose();
+      amountController.dispose();
+      memoController.dispose();
+    }
+  }
+
+  String _entryLabel(String entryType) {
+    switch (entryType) {
+      case 'opening':
+        return 'رصيد افتتاحي';
+      case 'credit_sale':
+        return 'بيع آجل';
+      case 'receipt':
+        return 'تحصيل';
+      case 'purchase':
+        return 'فاتورة شراء';
+      case 'payment':
+        return 'سداد';
+      default:
+        return entryType;
+    }
+  }
+
+  Widget _summaryCard(String title, double amount, IconData icon) {
+    return SizedBox(
+      width: 160,
+      child: Card(
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(icon, size: 20),
+              const SizedBox(height: 8),
+              Text(title, style: Theme.of(context).textTheme.bodySmall),
+              const SizedBox(height: 4),
+              Text(amount.toStringAsFixed(2), style: const TextStyle(fontWeight: FontWeight.bold)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _accountTile(LedgerAccount account) {
+    final isCustomer = account.type == 'customer';
+    return Card(
+      child: ExpansionTile(
+        leading: Icon(isCustomer ? Icons.person_outline : Icons.local_shipping_outlined),
+        title: Text(account.name),
+        subtitle: Text(isCustomer ? 'عميل' : 'مورد'),
+        trailing: Text(
+          '${account.balance.toStringAsFixed(2)}',
+          style: TextStyle(
+            fontWeight: FontWeight.bold,
+            color: account.balance > 0 ? Colors.orange.shade900 : null,
+          ),
+        ),
+        children: [
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: OutlinedButton.icon(
+                onPressed: () => _addTransaction(account),
+                icon: const Icon(Icons.add),
+                label: const Text('إضافة حركة'),
+              ),
+            ),
+          ),
+          FutureBuilder<List<LedgerTransaction>>(
+            future: StationDatabase.instance.getLedgerTransactions(account.id),
+            builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                return const ListTile(title: Text('تعذر تحميل كشف الحساب'));
+              }
+              if (!snapshot.hasData) {
+                return const Padding(
+                  padding: EdgeInsets.all(16),
+                  child: CircularProgressIndicator(),
+                );
+              }
+              final transactions = snapshot.data!;
+              if (transactions.isEmpty) {
+                return const ListTile(title: Text('لا توجد حركات مسجلة'));
+              }
+              return Column(
+                children: transactions.map((transaction) {
+                  final increasesDebt = transaction.entryType == 'opening' ||
+                      transaction.entryType == 'credit_sale' ||
+                      transaction.entryType == 'purchase';
+                  return ListTile(
+                    dense: true,
+                    title: Text(transaction.memo.isEmpty
+                        ? _entryLabel(transaction.entryType)
+                        : '${_entryLabel(transaction.entryType)} - ${transaction.memo}'),
+                    subtitle: Text(
+                      DateTime.tryParse(transaction.createdAt)?.toLocal().toString() ??
+                          transaction.createdAt,
+                    ),
+                    trailing: Text(
+                      '${increasesDebt ? '+' : '-'}${transaction.amount.toStringAsFixed(2)}',
+                      style: TextStyle(
+                        color: increasesDebt ? Colors.orange.shade900 : Colors.green.shade800,
+                      ),
+                    ),
+                  );
+                }).toList(),
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final summary = _summary;
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('الحسابات والتقارير'),
+        actions: [
+          IconButton(
+            onPressed: _loadAccounts,
+            tooltip: 'تحديث',
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
+      ),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: () async {
+          await showModalBottomSheet<void>(
+            context: context,
+            builder: (context) => SafeArea(
+              child: Wrap(
+                children: [
+                  ListTile(
+                    leading: const Icon(Icons.person_add_alt_1),
+                    title: const Text('إضافة حساب عميل أو مورد'),
+                    onTap: () {
+                      Navigator.pop(context);
+                      _addAccount();
+                    },
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.money_off),
+                    title: const Text('تسجيل مصروف'),
+                    onTap: () {
+                      Navigator.pop(context);
+                      _addExpense();
+                    },
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+        icon: const Icon(Icons.add),
+        label: const Text('إضافة'),
+      ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : _loadError != null
+              ? Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(_loadError!),
+                      const SizedBox(height: 8),
+                      FilledButton.icon(
+                        onPressed: _loadAccounts,
+                        icon: const Icon(Icons.refresh),
+                        label: const Text('إعادة المحاولة'),
+                      ),
+                    ],
+                  ),
+                )
+              : RefreshIndicator(
+                  onRefresh: _loadAccounts,
+                  child: ListView(
+                    padding: const EdgeInsets.fromLTRB(12, 12, 12, 88),
+                    children: [
+                      Text('ملخص إجمالي', style: Theme.of(context).textTheme.titleLarge),
+                      if (summary != null)
+                        Wrap(
+                          children: [
+                            _summaryCard('المبيعات', summary.sales, Icons.point_of_sale),
+                            _summaryCard('الآجل', summary.creditSales, Icons.receipt_long),
+                            _summaryCard('المشتريات', summary.purchases, Icons.shopping_cart),
+                            _summaryCard('المصروفات', summary.expenses, Icons.money_off),
+                            _summaryCard('التحصيلات', summary.receipts, Icons.payments),
+                            _summaryCard('مدفوعات الموردين', summary.payments, Icons.outbox),
+                            _summaryCard('ذمم العملاء', summary.receivables, Icons.people_outline),
+                            _summaryCard('ذمم الموردين', summary.payables, Icons.local_shipping),
+                          ],
+                        ),
+                      const SizedBox(height: 8),
+                      Text('آخر المصروفات', style: Theme.of(context).textTheme.titleLarge),
+                      if (_expenses.isEmpty)
+                        const ListTile(title: Text('لا توجد مصروفات إضافية مسجلة')),
+                      ..._expenses.take(10).map(
+                            (expense) => ListTile(
+                              leading: const Icon(Icons.money_off),
+                              title: Text(expense.category),
+                              subtitle: Text(
+                                expense.memo.isEmpty ? expense.createdAt : expense.memo,
+                              ),
+                              trailing: Text(expense.amount.toStringAsFixed(2)),
+                            ),
+                          ),
+                      const SizedBox(height: 8),
+                      Text('دفتر العملاء والموردين', style: Theme.of(context).textTheme.titleLarge),
+                      SegmentedButton<String>(
+                        segments: const [
+                          ButtonSegment(value: 'all', label: Text('الكل')),
+                          ButtonSegment(value: 'customer', label: Text('العملاء')),
+                          ButtonSegment(value: 'supplier', label: Text('الموردون')),
+                        ],
+                        selected: {_filter},
+                        onSelectionChanged: (selection) {
+                          setState(() => _filter = selection.first);
+                          _loadAccounts();
+                        },
+                      ),
+                      if (_accounts.isEmpty)
+                        const Card(
+                          child: Padding(
+                            padding: EdgeInsets.all(16),
+                            child: Text('لا توجد حسابات في هذا التصنيف. أضف حساباً للبدء.'),
+                          ),
+                        ),
+                      ..._accounts.map(_accountTile),
                     ],
                   ),
                 ),
