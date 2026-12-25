@@ -50,6 +50,7 @@ class ShiftSummary {
   final String closedAt;
   final double totalLiters;
   final double totalAmount;
+  final double creditSales;
   final double expenses;
   final double cashCollected;
   final double variance;
@@ -61,6 +62,7 @@ class ShiftSummary {
     required this.closedAt,
     required this.totalLiters,
     required this.totalAmount,
+    required this.creditSales,
     required this.expenses,
     required this.cashCollected,
     required this.variance,
@@ -100,7 +102,7 @@ class StationDatabase {
     final dbPath = p.join(await getDatabasesPath(), 'fuel_station.db');
     _db = await openDatabase(
       dbPath,
-      version: 2,
+      version: 3,
       onCreate: (db, version) async {
         await _createTables(db);
       },
@@ -128,6 +130,9 @@ class StationDatabase {
             )
           ''');
         }
+        if (oldVersion < 3) {
+          await db.execute('ALTER TABLE shift_closures ADD COLUMN credit_sales REAL NOT NULL DEFAULT 0');
+        }
       },
     );
     return _db!;
@@ -153,6 +158,7 @@ class StationDatabase {
         closed_at TEXT NOT NULL,
         total_liters REAL NOT NULL,
         total_amount REAL NOT NULL,
+        credit_sales REAL NOT NULL DEFAULT 0,
         expenses REAL NOT NULL DEFAULT 0,
         cash_collected REAL NOT NULL DEFAULT 0,
         variance REAL NOT NULL DEFAULT 0
@@ -211,13 +217,14 @@ class StationDatabase {
     required String title,
     required String fuelType,
     required double pricePerLiter,
+    double? previousReading,
   }) async {
     final db = await database;
     await db.insert('nozzles', {
       'title': title.trim(),
       'fuel_type': fuelType.trim(),
       'price_per_liter': pricePerLiter,
-      'previous_reading': null,
+      'previous_reading': previousReading,
       'is_active': 1,
     });
   }
@@ -228,6 +235,7 @@ class StationDatabase {
     required String fuelType,
     required double pricePerLiter,
     required bool isActive,
+    required double? previousReading,
   }) async {
     final db = await database;
     await db.update(
@@ -236,6 +244,7 @@ class StationDatabase {
         'title': title.trim(),
         'fuel_type': fuelType.trim(),
         'price_per_liter': pricePerLiter,
+        'previous_reading': previousReading,
         'is_active': isActive ? 1 : 0,
       },
       where: 'id = ?',
@@ -249,6 +258,7 @@ class StationDatabase {
     required Map<int, double> currentReadings,
     required Map<int, double> tankReturns,
     required List<NozzleRecord> nozzles,
+    required double creditSales,
     required double expenses,
     required double cashCollected,
   }) async {
@@ -288,7 +298,7 @@ class StationDatabase {
         );
       }
 
-      final expectedCash = (totalAmount - expenses).clamp(0.0, double.infinity);
+      final expectedCash = (totalAmount - creditSales - expenses).clamp(0.0, double.infinity);
       final variance = cashCollected - expectedCash;
 
       final shiftId = await txn.insert('shift_closures', {
@@ -297,6 +307,7 @@ class StationDatabase {
         'closed_at': DateTime.now().toIso8601String(),
         'total_liters': totalLiters,
         'total_amount': totalAmount,
+        'credit_sales': creditSales,
         'expenses': expenses,
         'cash_collected': cashCollected,
         'variance': variance,
@@ -322,11 +333,20 @@ class StationDatabase {
         closedAt: (row['closed_at'] as String?) ?? '',
         totalLiters: ((row['total_liters'] as num?) ?? 0).toDouble(),
         totalAmount: ((row['total_amount'] as num?) ?? 0).toDouble(),
+        creditSales: ((row['credit_sales'] as num?) ?? 0).toDouble(),
         expenses: ((row['expenses'] as num?) ?? 0).toDouble(),
         cashCollected: ((row['cash_collected'] as num?) ?? 0).toDouble(),
         variance: ((row['variance'] as num?) ?? 0).toDouble(),
       );
     }).toList();
+  }
+
+  Future<void> deleteShift(int shiftId) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      await txn.delete('shift_nozzle_details', where: 'shift_id = ?', whereArgs: [shiftId]);
+      await txn.delete('shift_closures', where: 'id = ?', whereArgs: [shiftId]);
+    });
   }
 
   Future<List<ShiftNozzleDetail>> getShiftDetails(int shiftId) async {
@@ -416,6 +436,7 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
   final Map<int, TextEditingController> _currentControllers = {};
   final Map<int, TextEditingController> _returnControllers = {};
   final TextEditingController _workerController = TextEditingController(text: 'عامل الوردية');
+  final TextEditingController _creditController = TextEditingController();
   final TextEditingController _expensesController = TextEditingController();
   final TextEditingController _cashController = TextEditingController();
   bool _loading = true;
@@ -466,17 +487,19 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
       c.dispose();
     }
     _workerController.dispose();
+    _creditController.dispose();
     _expensesController.dispose();
     _cashController.dispose();
     super.dispose();
   }
 
+  double get _creditSales => double.tryParse(_creditController.text.trim()) ?? 0.0;
   double get _expenses => double.tryParse(_expensesController.text.trim()) ?? 0.0;
   double get _cashCollected => double.tryParse(_cashController.text.trim()) ?? 0.0;
 
-  double get _totalNetLiters {
+  double _fuelLiters(String fuelType) {
     double sum = 0;
-    for (final nozzle in _nozzles) {
+    for (final nozzle in _nozzles.where((n) => n.fuelType == fuelType)) {
       final cur = double.tryParse(_currentControllers[nozzle.id]?.text.trim() ?? '');
       final ret = double.tryParse(_returnControllers[nozzle.id]?.text.trim() ?? '') ?? 0.0;
       if (cur != null && nozzle.previousReading != null && cur >= nozzle.previousReading!) {
@@ -485,6 +508,8 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
     }
     return sum;
   }
+
+  double get _totalNetLiters => _fuelLiters('بنزين') + _fuelLiters('ديزل');
 
   double get _totalAmount {
     double sum = 0;
@@ -499,12 +524,12 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
     return sum;
   }
 
-  double get _expectedCash => (_totalAmount - _expenses).clamp(0.0, double.infinity);
+  double get _expectedCash => (_totalAmount - _creditSales - _expenses).clamp(0.0, double.infinity);
   double get _variance => _cashCollected - _expectedCash;
 
   bool get _canCloseShift {
     if (_nozzles.isEmpty || _saving) return false;
-    if (_expenses < 0 || _cashCollected < 0) return false;
+    if (_creditSales < 0 || _expenses < 0 || _cashCollected < 0) return false;
 
     for (final nozzle in _nozzles) {
       final currentText = _currentControllers[nozzle.id]?.text.trim() ?? '';
@@ -541,8 +566,10 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text('العامل: $worker'),
-            Text('إجمالي اللترات: ${_totalNetLiters.toStringAsFixed(2)} لتر'),
+            Text('بنزين: ${_fuelLiters('بنزين').toStringAsFixed(2)} لتر'),
+            Text('ديزل: ${_fuelLiters('ديزل').toStringAsFixed(2)} لتر'),
             Text('إجمالي المبيعات: ${_totalAmount.toStringAsFixed(2)}'),
+            Text('مبيعات آجلة: ${_creditSales.toStringAsFixed(2)}'),
             Text('المصروفات: ${_expenses.toStringAsFixed(2)}'),
             Text('المتوقع تحصيله: ${_expectedCash.toStringAsFixed(2)}'),
             Text('النقد المحصل: ${_cashCollected.toStringAsFixed(2)}'),
@@ -581,6 +608,7 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
         currentReadings: currentReadings,
         tankReturns: tankReturns,
         nozzles: _nozzles,
+        creditSales: _creditSales,
         expenses: _expenses,
         cashCollected: _cashCollected,
       );
@@ -605,7 +633,7 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
           : Column(
               children: [
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
                   child: Column(
                     children: [
                       TextField(
@@ -617,12 +645,15 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                         ),
                       ),
                       const SizedBox(height: 6),
-                      Align(
-                        alignment: Alignment.centerRight,
-                        child: Text(
-                          'بدأت منذ $_shiftStartedAt',
-                          style: Theme.of(context).textTheme.bodySmall,
-                        ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Text('بدأت منذ $_shiftStartedAt', style: Theme.of(context).textTheme.bodySmall),
+                          Text(
+                            'بنزين: ${_fuelLiters('بنزين').toStringAsFixed(1)} | ديزل: ${_fuelLiters('ديزل').toStringAsFixed(1)}',
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ],
                       ),
                     ],
                   ),
@@ -640,9 +671,9 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                             curVal != null && nozzle.previousReading != null && curVal < nozzle.previousReading!;
 
                         return Card(
-                          margin: const EdgeInsets.only(bottom: 12),
+                          margin: const EdgeInsets.only(bottom: 10),
                           child: Padding(
-                            padding: const EdgeInsets.all(14),
+                            padding: const EdgeInsets.all(12),
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
@@ -651,18 +682,18 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                                   children: [
                                     Text(
                                       nozzle.title,
-                                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
                                     ),
                                     Text('${nozzle.fuelType} - ${nozzle.pricePerLiter.toStringAsFixed(2)} للتر'),
                                   ],
                                 ),
-                                const SizedBox(height: 10),
+                                const SizedBox(height: 8),
                                 Row(
                                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                   children: [
                                     const Text('القراءة السابقة'),
                                     Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                                       decoration: BoxDecoration(
                                         color: const Color(0xFF0F172A),
                                         borderRadius: BorderRadius.circular(10),
@@ -674,7 +705,7 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                                     ),
                                   ],
                                 ),
-                                const SizedBox(height: 12),
+                                const SizedBox(height: 10),
                                 Row(
                                   children: [
                                     Expanded(
@@ -684,12 +715,13 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                                         decoration: InputDecoration(
                                           labelText: 'القراءة الحالية',
                                           border: const OutlineInputBorder(),
+                                          isDense: true,
                                           errorText: isInvalidReading ? 'أقل من السابقة' : null,
                                         ),
                                         onChanged: (_) => setState(() {}),
                                       ),
                                     ),
-                                    const SizedBox(width: 10),
+                                    const SizedBox(width: 8),
                                     Expanded(
                                       child: TextField(
                                         controller: returnCtrl,
@@ -697,6 +729,7 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                                         decoration: const InputDecoration(
                                           labelText: 'مرتجع للخزان',
                                           border: OutlineInputBorder(),
+                                          isDense: true,
                                         ),
                                         onChanged: (_) => setState(() {}),
                                       ),
@@ -704,7 +737,7 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                                   ],
                                 ),
                                 if (curVal != null && nozzle.previousReading != null && !isInvalidReading) ...[
-                                  const SizedBox(height: 8),
+                                  const SizedBox(height: 6),
                                   Text(
                                     'الصافي: ${((curVal - nozzle.previousReading! - retVal).clamp(0.0, double.infinity)).toStringAsFixed(2)} لتر',
                                     style: Theme.of(context).textTheme.bodySmall,
@@ -716,19 +749,32 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                         );
                       }),
                       Card(
-                        margin: const EdgeInsets.only(bottom: 16),
+                        margin: const EdgeInsets.only(bottom: 14),
                         child: Padding(
-                          padding: const EdgeInsets.all(14),
+                          padding: const EdgeInsets.all(12),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
                               const Text(
-                                'تسوية الصندوق والمصروفات',
+                                'تسوية الصندوق والآجل والمصروفات',
                                 style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
                               ),
-                              const SizedBox(height: 10),
+                              const SizedBox(height: 8),
                               Row(
                                 children: [
+                                  Expanded(
+                                    child: TextField(
+                                      controller: _creditController,
+                                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                                      decoration: const InputDecoration(
+                                        labelText: 'مبيعات آجلة',
+                                        border: OutlineInputBorder(),
+                                        isDense: true,
+                                      ),
+                                      onChanged: (_) => setState(() {}),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
                                   Expanded(
                                     child: TextField(
                                       controller: _expensesController,
@@ -736,25 +782,25 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                                       decoration: const InputDecoration(
                                         labelText: 'المصروفات',
                                         border: OutlineInputBorder(),
-                                      ),
-                                      onChanged: (_) => setState(() {}),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: TextField(
-                                      controller: _cashController,
-                                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                                      decoration: const InputDecoration(
-                                        labelText: 'النقد المحصل',
-                                        border: OutlineInputBorder(),
+                                        isDense: true,
                                       ),
                                       onChanged: (_) => setState(() {}),
                                     ),
                                   ),
                                 ],
                               ),
-                              const SizedBox(height: 10),
+                              const SizedBox(height: 8),
+                              TextField(
+                                controller: _cashController,
+                                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                                decoration: const InputDecoration(
+                                  labelText: 'النقد المحصل',
+                                  border: OutlineInputBorder(),
+                                  isDense: true,
+                                ),
+                                onChanged: (_) => setState(() {}),
+                              ),
+                              const SizedBox(height: 8),
                               Text('إجمالي المبيعات: ${_totalAmount.toStringAsFixed(2)}'),
                               Text('المتوقع تحصيله: ${_expectedCash.toStringAsFixed(2)}'),
                               Text(
@@ -773,10 +819,10 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                 ),
                 SafeArea(
                   child: Padding(
-                    padding: const EdgeInsets.all(16),
+                    padding: const EdgeInsets.all(14),
                     child: SizedBox(
                       width: double.infinity,
-                      height: 52,
+                      height: 50,
                       child: FilledButton(
                         onPressed: _canCloseShift ? _confirmAndCloseShift : null,
                         child: _saving
@@ -812,14 +858,21 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
     _shiftsFuture = StationDatabase.instance.getShifts();
   }
 
+  void _reload() {
+    setState(() {
+      _shiftsFuture = StationDatabase.instance.getShifts();
+    });
+  }
+
   Future<void> _copyCsv(List<ShiftSummary> shifts) async {
     final buffer = StringBuffer();
-    buffer.writeln('id,worker_name,opened_at,closed_at,total_liters,total_amount,expenses,cash_collected,variance');
+    buffer.writeln('id,worker_name,opened_at,closed_at,total_liters,total_amount,credit_sales,expenses,cash_collected,variance');
     for (final s in shifts) {
       buffer.writeln(
         '${s.id},"${s.workerName.replaceAll('"', '""')}","${s.openedAt}","${s.closedAt}",'
         '${s.totalLiters.toStringAsFixed(2)},${s.totalAmount.toStringAsFixed(2)},'
-        '${s.expenses.toStringAsFixed(2)},${s.cashCollected.toStringAsFixed(2)},${s.variance.toStringAsFixed(2)}',
+        '${s.creditSales.toStringAsFixed(2)},${s.expenses.toStringAsFixed(2)},'
+        '${s.cashCollected.toStringAsFixed(2)},${s.variance.toStringAsFixed(2)}',
       );
     }
     await Clipboard.setData(ClipboardData(text: buffer.toString()));
@@ -827,6 +880,24 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('تم نسخ سجل الورديات بصيغة CSV إلى الحافظة')),
     );
+  }
+
+  Future<void> _deleteShift(ShiftSummary shift) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('حذف وردية'),
+        content: Text('هل تريد حذف وردية #${shift.id} من السجل؟'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('حذف')),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    await StationDatabase.instance.deleteShift(shift.id);
+    if (!mounted) return;
+    _reload();
   }
 
   Future<void> _openDetails(ShiftSummary shift) async {
@@ -840,6 +911,7 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
       ..writeln('الإغلاق: ${shift.closedAt}')
       ..writeln('إجمالي اللترات: ${shift.totalLiters.toStringAsFixed(2)}')
       ..writeln('إجمالي المبيعات: ${shift.totalAmount.toStringAsFixed(2)}')
+      ..writeln('مبيعات آجلة: ${shift.creditSales.toStringAsFixed(2)}')
       ..writeln('المصروفات: ${shift.expenses.toStringAsFixed(2)}')
       ..writeln('النقد المحصل: ${shift.cashCollected.toStringAsFixed(2)}')
       ..writeln('العجز/الزيادة: ${shift.variance >= 0 ? '+' : ''}${shift.variance.toStringAsFixed(2)}')
@@ -899,7 +971,12 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('سجل الورديات')),
+      appBar: AppBar(
+        title: const Text('سجل الورديات'),
+        actions: [
+          IconButton(onPressed: _reload, icon: const Icon(Icons.refresh)),
+        ],
+      ),
       body: FutureBuilder<List<ShiftSummary>>(
         future: _shiftsFuture,
         builder: (context, snapshot) {
@@ -935,14 +1012,23 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
                         onTap: () => _openDetails(s),
                         title: Text('وردية #${s.id} - ${s.workerName}'),
                         subtitle: Text(
-                          'اللترات: ${s.totalLiters.toStringAsFixed(1)} | المبيعات: ${s.totalAmount.toStringAsFixed(2)} | المصروفات: ${s.expenses.toStringAsFixed(2)}',
+                          'اللترات: ${s.totalLiters.toStringAsFixed(1)} | المبيعات: ${s.totalAmount.toStringAsFixed(2)} | آجل: ${s.creditSales.toStringAsFixed(2)} | مصروفات: ${s.expenses.toStringAsFixed(2)}',
                         ),
-                        trailing: Text(
-                          '${s.variance >= 0 ? '+' : ''}${s.variance.toStringAsFixed(2)}',
-                          style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            color: s.variance < 0 ? Colors.red : Colors.green.shade800,
-                          ),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              '${s.variance >= 0 ? '+' : ''}${s.variance.toStringAsFixed(2)}',
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                color: s.variance < 0 ? Colors.red : Colors.green.shade800,
+                              ),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.delete_outline),
+                              onPressed: () => _deleteShift(s),
+                            ),
+                          ],
                         ),
                       ),
                     );
@@ -991,6 +1077,9 @@ class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
     final priceCtrl = TextEditingController(
       text: existing != null ? existing.pricePerLiter.toString() : '',
     );
+    final prevCtrl = TextEditingController(
+      text: existing?.previousReading != null ? existing!.previousReading.toString() : '',
+    );
     String fuelType = existing?.fuelType ?? 'بنزين';
     bool isActive = existing?.isActive ?? true;
 
@@ -1027,6 +1116,12 @@ class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
                 keyboardType: const TextInputType.numberWithOptions(decimal: true),
                 decoration: const InputDecoration(labelText: 'سعر اللتر'),
               ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: prevCtrl,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: const InputDecoration(labelText: 'القراءة السابقة (اختياري)'),
+              ),
               if (existing != null)
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
@@ -1048,11 +1143,15 @@ class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
     final price = double.tryParse(priceCtrl.text.trim());
     if (titleCtrl.text.trim().isEmpty || price == null || price <= 0) return;
 
+    final prevText = prevCtrl.text.trim();
+    final prevReading = prevText.isEmpty ? null : double.tryParse(prevText);
+
     if (existing == null) {
       await StationDatabase.instance.addNozzle(
         title: titleCtrl.text,
         fuelType: fuelType,
         pricePerLiter: price,
+        previousReading: prevReading,
       );
     } else {
       await StationDatabase.instance.updateNozzle(
@@ -1061,6 +1160,7 @@ class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
         fuelType: fuelType,
         pricePerLiter: price,
         isActive: isActive,
+        previousReading: prevReading,
       );
     }
 
