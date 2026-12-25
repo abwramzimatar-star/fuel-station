@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
@@ -1095,6 +1097,32 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
     );
   }
 
+  Future<void> _copyJson(List<ShiftSummary> shifts) async {
+    final json = jsonEncode(
+      shifts
+          .map(
+            (shift) => {
+              'id': shift.id,
+              'worker_name': shift.workerName,
+              'opened_at': shift.openedAt,
+              'closed_at': shift.closedAt,
+              'total_liters': shift.totalLiters,
+              'total_amount': shift.totalAmount,
+              'credit_sales': shift.creditSales,
+              'expenses': shift.expenses,
+              'cash_collected': shift.cashCollected,
+              'variance': shift.variance,
+            },
+          )
+          .toList(),
+    );
+    await Clipboard.setData(ClipboardData(text: json));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('تم نسخ سجل الورديات بصيغة JSON إلى الحافظة')),
+    );
+  }
+
   Future<void> _deleteShift(ShiftSummary shift) async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -1353,6 +1381,17 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
                     onPressed: () => _copyCsv(shifts),
                     icon: const Icon(Icons.table_view),
                     label: const Text('نسخ السجل كامل (CSV)'),
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: () => _copyJson(shifts),
+                    icon: const Icon(Icons.data_object),
+                    label: const Text('نسخ السجل كامل (JSON)'),
                   ),
                 ),
               ),
