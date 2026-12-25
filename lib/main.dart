@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
@@ -530,6 +531,7 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
   Future<void> _confirmAndCloseShift() async {
     if (!_canCloseShift) return;
 
+    final worker = _workerController.text.trim().isEmpty ? 'عامل الوردية' : _workerController.text.trim();
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -538,7 +540,7 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('العامل: ${_workerController.text.trim().isEmpty ? 'عامل الوردية' : _workerController.text.trim()}'),
+            Text('العامل: $worker'),
             Text('إجمالي اللترات: ${_totalNetLiters.toStringAsFixed(2)} لتر'),
             Text('إجمالي المبيعات: ${_totalAmount.toStringAsFixed(2)}'),
             Text('المصروفات: ${_expenses.toStringAsFixed(2)}'),
@@ -574,7 +576,7 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
     setState(() => _saving = true);
     try {
       await StationDatabase.instance.closeShiftAndCarryForward(
-        workerName: _workerController.text,
+        workerName: worker,
         openedAt: _shiftStartedAt,
         currentReadings: currentReadings,
         tankReturns: tankReturns,
@@ -810,9 +812,46 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
     _shiftsFuture = StationDatabase.instance.getShifts();
   }
 
+  Future<void> _copyCsv(List<ShiftSummary> shifts) async {
+    final buffer = StringBuffer();
+    buffer.writeln('id,worker_name,opened_at,closed_at,total_liters,total_amount,expenses,cash_collected,variance');
+    for (final s in shifts) {
+      buffer.writeln(
+        '${s.id},"${s.workerName.replaceAll('"', '""')}","${s.openedAt}","${s.closedAt}",'
+        '${s.totalLiters.toStringAsFixed(2)},${s.totalAmount.toStringAsFixed(2)},'
+        '${s.expenses.toStringAsFixed(2)},${s.cashCollected.toStringAsFixed(2)},${s.variance.toStringAsFixed(2)}',
+      );
+    }
+    await Clipboard.setData(ClipboardData(text: buffer.toString()));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('تم نسخ سجل الورديات بصيغة CSV إلى الحافظة')),
+    );
+  }
+
   Future<void> _openDetails(ShiftSummary shift) async {
     final details = await StationDatabase.instance.getShiftDetails(shift.id);
     if (!mounted) return;
+
+    final reportText = StringBuffer()
+      ..writeln('تقرير وردية #${shift.id}')
+      ..writeln('العامل: ${shift.workerName}')
+      ..writeln('الفتح: ${shift.openedAt}')
+      ..writeln('الإغلاق: ${shift.closedAt}')
+      ..writeln('إجمالي اللترات: ${shift.totalLiters.toStringAsFixed(2)}')
+      ..writeln('إجمالي المبيعات: ${shift.totalAmount.toStringAsFixed(2)}')
+      ..writeln('المصروفات: ${shift.expenses.toStringAsFixed(2)}')
+      ..writeln('النقد المحصل: ${shift.cashCollected.toStringAsFixed(2)}')
+      ..writeln('العجز/الزيادة: ${shift.variance >= 0 ? '+' : ''}${shift.variance.toStringAsFixed(2)}')
+      ..writeln('--- التفاصيل ---');
+
+    for (final d in details) {
+      reportText.writeln(
+        '${d.nozzleTitle} (${d.fuelType}): سابقة=${d.previousReading?.toString() ?? 'غير مسجلة'}, '
+        'حالية=${d.currentReading}, مرتجع=${d.tankReturn}, صافي=${d.netLiters.toStringAsFixed(2)}',
+      );
+    }
+
     showModalBottomSheet(
       context: context,
       builder: (ctx) => Directionality(
@@ -821,7 +860,24 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
           padding: const EdgeInsets.all(16),
           child: ListView(
             children: [
-              Text('وردية #${shift.id} - ${shift.workerName}', style: Theme.of(ctx).textTheme.titleMedium),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text('وردية #${shift.id} - ${shift.workerName}', style: Theme.of(ctx).textTheme.titleMedium),
+                  TextButton.icon(
+                    onPressed: () async {
+                      await Clipboard.setData(ClipboardData(text: reportText.toString()));
+                      if (ctx.mounted) {
+                        ScaffoldMessenger.of(ctx).showSnackBar(
+                          const SnackBar(content: Text('تم نسخ تقرير الوردية')),
+                        );
+                      }
+                    },
+                    icon: const Icon(Icons.copy),
+                    label: const Text('نسخ'),
+                  ),
+                ],
+              ),
               const SizedBox(height: 8),
               ...details.map(
                 (d) => ListTile(
@@ -854,29 +910,46 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
           if (shifts.isEmpty) {
             return const Center(child: Text('لا توجد ورديات مغلقة بعد'));
           }
-          return ListView.builder(
-            padding: const EdgeInsets.all(16),
-            itemCount: shifts.length,
-            itemBuilder: (context, index) {
-              final s = shifts[index];
-              return Card(
-                margin: const EdgeInsets.only(bottom: 10),
-                child: ListTile(
-                  onTap: () => _openDetails(s),
-                  title: Text('وردية #${s.id} - ${s.workerName}'),
-                  subtitle: Text(
-                    'اللترات: ${s.totalLiters.toStringAsFixed(1)} | المبيعات: ${s.totalAmount.toStringAsFixed(2)} | المصروفات: ${s.expenses.toStringAsFixed(2)}',
-                  ),
-                  trailing: Text(
-                    '${s.variance >= 0 ? '+' : ''}${s.variance.toStringAsFixed(2)}',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      color: s.variance < 0 ? Colors.red : Colors.green.shade800,
-                    ),
+          return Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: () => _copyCsv(shifts),
+                    icon: const Icon(Icons.table_view),
+                    label: const Text('نسخ السجل كامل (CSV)'),
                   ),
                 ),
-              );
-            },
+              ),
+              Expanded(
+                child: ListView.builder(
+                  padding: const EdgeInsets.all(16),
+                  itemCount: shifts.length,
+                  itemBuilder: (context, index) {
+                    final s = shifts[index];
+                    return Card(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      child: ListTile(
+                        onTap: () => _openDetails(s),
+                        title: Text('وردية #${s.id} - ${s.workerName}'),
+                        subtitle: Text(
+                          'اللترات: ${s.totalLiters.toStringAsFixed(1)} | المبيعات: ${s.totalAmount.toStringAsFixed(2)} | المصروفات: ${s.expenses.toStringAsFixed(2)}',
+                        ),
+                        trailing: Text(
+                          '${s.variance >= 0 ? '+' : ''}${s.variance.toStringAsFixed(2)}',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            color: s.variance < 0 ? Colors.red : Colors.green.shade800,
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
           );
         },
       ),
@@ -934,14 +1007,19 @@ class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
                 decoration: const InputDecoration(labelText: 'اسم المضخة / المسدس'),
               ),
               const SizedBox(height: 10),
-              DropdownButtonFormField<String>(
-                value: fuelType,
-                items: const [
-                  DropdownMenuItem(value: 'بنزين', child: Text('بنزين')),
-                  DropdownMenuItem(value: 'ديزل', child: Text('ديزل')),
-                ],
-                onChanged: (v) => setDialogState(() => fuelType = v ?? 'بنزين'),
+              InputDecorator(
                 decoration: const InputDecoration(labelText: 'نوع الوقود'),
+                child: DropdownButtonHideUnderline(
+                  child: DropdownButton<String>(
+                    isExpanded: true,
+                    value: fuelType,
+                    items: const [
+                      DropdownMenuItem(value: 'بنزين', child: Text('بنزين')),
+                      DropdownMenuItem(value: 'ديزل', child: Text('ديزل')),
+                    ],
+                    onChanged: (v) => setDialogState(() => fuelType = v ?? 'بنزين'),
+                  ),
+                ),
               ),
               const SizedBox(height: 10),
               TextField(
