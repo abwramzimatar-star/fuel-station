@@ -3314,38 +3314,38 @@ class _AccountsTabState extends State<AccountsTab> {
                             (expense) => ListTile(
                               leading: const Icon(Icons.money_off),
                               title: Text(expense.category),
-                              subtitle: Text(
-                                expense.memo.isEmpty ? expense.createdAt : expense.memo,
-                              ),
+                              subtitle: Text(expense.memo.isEmpty
+                                  ? expense.createdAt
+                                  : expense.memo),
+                              trailing: Text(expense.amount.toStringAsFixed(2)),
+                            ),
+                          ),
                       const SizedBox(height: 8),
                       Text('حركة الصندوق', style: Theme.of(context).textTheme.titleLarge),
                       if (_cashTransactions.isEmpty)
                         const ListTile(title: Text('لا توجد حركات نقدية مسجلة')),
                       ..._cashTransactions.take(20).map(
-                                (transaction) => ListTile(
-                                  leading: Icon(
-                                    transaction.direction == 'in'
-                                        ? Icons.south_west
-                                        : Icons.north_east,
-                                    color: transaction.direction == 'in'
-                                        ? Colors.green.shade800
-                                        : Colors.red.shade700,
-                                  ),
-                                  title: Text(
-                                    transaction.memo.isEmpty
-                                        ? _cashSourceLabel(transaction.sourceType)
-                                        : '${_cashSourceLabel(transaction.sourceType)} - ${transaction.memo}',
-                                  ),
-                                  subtitle: Text(
-                                    DateTime.tryParse(transaction.createdAt)?.toLocal().toString() ??
-                                        transaction.createdAt,
-                                  ),
-                                  trailing: Text(
-                                    '${transaction.direction == 'in' ? '+' : '-'}${transaction.amount.toStringAsFixed(2)}',
-                                  ),
-                                ),
+                            (transaction) => ListTile(
+                              leading: Icon(
+                                transaction.direction == 'in'
+                                    ? Icons.south_west
+                                    : Icons.north_east,
+                                color: transaction.direction == 'in'
+                                    ? Colors.green.shade800
+                                    : Colors.red.shade700,
                               ),
-                              trailing: Text(expense.amount.toStringAsFixed(2)),
+                              title: Text(
+                                transaction.memo.isEmpty
+                                    ? _cashSourceLabel(transaction.sourceType)
+                                    : '${_cashSourceLabel(transaction.sourceType)} - ${transaction.memo}',
+                              ),
+                              subtitle: Text(
+                                DateTime.tryParse(transaction.createdAt)?.toLocal().toString() ??
+                                    transaction.createdAt,
+                              ),
+                              trailing: Text(
+                                '${transaction.direction == 'in' ? '+' : '-'}${transaction.amount.toStringAsFixed(2)}',
+                              ),
                             ),
                           ),
                       const SizedBox(height: 8),
