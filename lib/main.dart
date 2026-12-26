@@ -159,6 +159,22 @@ class ExpenseEntry {
   });
 }
 
+class CashTransaction {
+  final String direction;
+  final double amount;
+  final String sourceType;
+  final String memo;
+  final String createdAt;
+
+  const CashTransaction({
+    required this.direction,
+    required this.amount,
+    required this.sourceType,
+    required this.memo,
+    required this.createdAt,
+  });
+}
+
 class AccountingSummary {
   final double sales;
   final double creditSales;
@@ -168,6 +184,9 @@ class AccountingSummary {
   final double payments;
   final double receivables;
   final double payables;
+  final double cashIn;
+  final double cashOut;
+  final double cashBalance;
 
   const AccountingSummary({
     required this.sales,
@@ -178,6 +197,9 @@ class AccountingSummary {
     required this.payments,
     required this.receivables,
     required this.payables,
+    required this.cashIn,
+    required this.cashOut,
+    required this.cashBalance,
   });
 }
 
@@ -201,7 +223,7 @@ class StationDatabase {
     final dbPath = p.join(await getDatabasesPath(), 'fuel_station.db');
     return openDatabase(
       dbPath,
-      version: 5,
+      version: 6,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
@@ -209,6 +231,7 @@ class StationDatabase {
         await _createTables(db);
         await _createInventoryTables(db);
         await _createLedgerTables(db);
+        await _createCashTables(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -243,6 +266,10 @@ class StationDatabase {
         if (oldVersion < 5) {
           await _createLedgerTables(db);
           await _backfillLedger(db);
+        }
+        if (oldVersion < 6) {
+          await _createCashTables(db);
+          await _backfillCash(db);
         }
       },
     );
@@ -323,6 +350,95 @@ class StationDatabase {
     await db.execute(
       'CREATE INDEX IF NOT EXISTS idx_ledger_transactions_account ON ledger_transactions (account_id, id DESC)',
     );
+  }
+
+  Future<void> _createCashTables(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS cash_transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        direction TEXT NOT NULL CHECK (direction IN ('in', 'out')),
+        amount REAL NOT NULL CHECK (amount > 0),
+        source_type TEXT NOT NULL,
+        memo TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        shift_id INTEGER,
+        ledger_transaction_id INTEGER,
+        expense_id INTEGER,
+        FOREIGN KEY (shift_id) REFERENCES shift_closures (id) ON DELETE CASCADE,
+        FOREIGN KEY (ledger_transaction_id) REFERENCES ledger_transactions (id) ON DELETE CASCADE,
+        FOREIGN KEY (expense_id) REFERENCES expense_entries (id) ON DELETE CASCADE
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_cash_transactions_created_at ON cash_transactions (created_at DESC)',
+    );
+  }
+
+  Future<void> _backfillCash(DatabaseExecutor db) async {
+    final shifts = await db.query(
+      'shift_closures',
+      columns: ['id', 'cash_collected', 'expenses', 'closed_at'],
+      orderBy: 'id ASC',
+    );
+    for (final shift in shifts) {
+      final cashCollected = (shift['cash_collected'] as num).toDouble();
+      final expenses = (shift['expenses'] as num).toDouble();
+      if (cashCollected + expenses > 0) {
+        await db.insert('cash_transactions', {
+          'direction': 'in',
+          'amount': cashCollected + expenses,
+          'source_type': 'shift',
+          'memo': 'تحصيل نقدي للوردية #${shift['id']}',
+          'created_at': shift['closed_at'],
+          'shift_id': shift['id'],
+        });
+      }
+      if (expenses > 0) {
+        await db.insert('cash_transactions', {
+          'direction': 'out',
+          'amount': expenses,
+          'source_type': 'shift_expense',
+          'memo': 'مصروفات الوردية #${shift['id']}',
+          'created_at': shift['closed_at'],
+          'shift_id': shift['id'],
+        });
+      }
+    }
+
+    final ledgerRows = await db.query(
+      'ledger_transactions',
+      columns: ['id', 'entry_type', 'amount', 'memo', 'created_at'],
+      where: "entry_type IN ('receipt', 'payment')",
+      orderBy: 'id ASC',
+    );
+    for (final row in ledgerRows) {
+      final isReceipt = row['entry_type'] == 'receipt';
+      await db.insert('cash_transactions', {
+        'direction': isReceipt ? 'in' : 'out',
+        'amount': row['amount'],
+        'source_type': isReceipt ? 'receipt' : 'payment',
+        'memo': row['memo'],
+        'created_at': row['created_at'],
+        'ledger_transaction_id': row['id'],
+      });
+    }
+
+    final expenseRows = await db.query(
+      'expense_entries',
+      columns: ['id', 'amount', 'memo', 'created_at'],
+      where: 'shift_id IS NULL',
+      orderBy: 'id ASC',
+    );
+    for (final row in expenseRows) {
+      await db.insert('cash_transactions', {
+        'direction': 'out',
+        'amount': row['amount'],
+        'source_type': 'expense',
+        'memo': row['memo'],
+        'created_at': row['created_at'],
+        'expense_id': row['id'],
+      });
+    }
   }
 
   Future<void> _backfillLedger(DatabaseExecutor db) async {
@@ -541,13 +657,23 @@ class StationDatabase {
         }
       }
 
-      await txn.insert('ledger_transactions', {
+      final transactionId = await txn.insert('ledger_transactions', {
         'account_id': accountId,
         'entry_type': entryType,
         'amount': amount,
         'memo': memo.trim(),
         'created_at': DateTime.now().toIso8601String(),
       });
+      if (entryType == 'receipt' || entryType == 'payment') {
+        await txn.insert('cash_transactions', {
+          'direction': entryType == 'receipt' ? 'in' : 'out',
+          'amount': amount,
+          'source_type': entryType,
+          'memo': memo.trim(),
+          'created_at': DateTime.now().toIso8601String(),
+          'ledger_transaction_id': transactionId,
+        });
+      }
     });
   }
 
@@ -560,11 +686,47 @@ class StationDatabase {
       throw ArgumentError('تصنيف المصروف والمبلغ مطلوبان');
     }
     final db = await database;
-    await db.insert('expense_entries', {
-      'category': category.trim(),
-      'amount': amount,
-      'memo': memo.trim(),
-      'created_at': DateTime.now().toIso8601String(),
+    await db.transaction((txn) async {
+      final createdAt = DateTime.now().toIso8601String();
+      final expenseId = await txn.insert('expense_entries', {
+        'category': category.trim(),
+        'amount': amount,
+        'memo': memo.trim(),
+        'created_at': createdAt,
+      });
+      await txn.insert('cash_transactions', {
+        'direction': 'out',
+        'amount': amount,
+        'source_type': 'expense',
+        'memo': memo.trim().isEmpty ? category.trim() : memo.trim(),
+        'created_at': createdAt,
+        'expense_id': expenseId,
+      });
+    });
+  }
+
+  Future<void> recordOpeningCash(double amount) async {
+    if (!amount.isFinite || amount <= 0) {
+      throw ArgumentError('الرصيد الافتتاحي للصندوق يجب أن يكون أكبر من صفر');
+    }
+    final db = await database;
+    await db.transaction((txn) async {
+      final existing = await txn.query(
+        'cash_transactions',
+        columns: ['id'],
+        where: "source_type = 'opening'",
+        limit: 1,
+      );
+      if (existing.isNotEmpty) {
+        throw StateError('تم تسجيل رصيد افتتاحي للصندوق مسبقاً');
+      }
+      await txn.insert('cash_transactions', {
+        'direction': 'in',
+        'amount': amount,
+        'source_type': 'opening',
+        'memo': 'رصيد افتتاحي للصندوق',
+        'created_at': DateTime.now().toIso8601String(),
+      });
     });
   }
 
@@ -583,6 +745,26 @@ class StationDatabase {
         .toList();
   }
 
+  Future<List<CashTransaction>> getRecentCashTransactions() async {
+    final db = await database;
+    final rows = await db.query(
+      'cash_transactions',
+      orderBy: 'id DESC',
+      limit: 50,
+    );
+    return rows
+        .map(
+          (row) => CashTransaction(
+            direction: row['direction'] as String,
+            amount: (row['amount'] as num).toDouble(),
+            sourceType: row['source_type'] as String,
+            memo: row['memo'] as String,
+            createdAt: row['created_at'] as String,
+          ),
+        )
+        .toList();
+  }
+
   Future<AccountingSummary> getAccountingSummary() async {
     final db = await database;
     final shiftRows = await db.rawQuery('''
@@ -594,6 +776,12 @@ class StationDatabase {
     final expenseRows = await db.rawQuery(
       'SELECT COALESCE(SUM(amount), 0) AS expenses FROM expense_entries',
     );
+    final cashRows = await db.rawQuery('''
+      SELECT
+        COALESCE(SUM(CASE WHEN direction = 'in' THEN amount ELSE 0 END), 0) AS cash_in,
+        COALESCE(SUM(CASE WHEN direction = 'out' THEN amount ELSE 0 END), 0) AS cash_out
+      FROM cash_transactions
+    ''');
     final ledgerRows = await db.rawQuery('''
       SELECT
         COALESCE(SUM(CASE WHEN t.entry_type = 'purchase' THEN t.amount ELSE 0 END), 0) AS purchases,
@@ -609,6 +797,9 @@ class StationDatabase {
     ''');
     final shifts = shiftRows.first;
     final ledger = ledgerRows.first;
+    final cash = cashRows.first;
+    final cashIn = (cash['cash_in'] as num).toDouble();
+    final cashOut = (cash['cash_out'] as num).toDouble();
     return AccountingSummary(
       sales: (shifts['sales'] as num).toDouble() +
           (ledger['manual_credit_sales'] as num).toDouble(),
@@ -620,6 +811,9 @@ class StationDatabase {
       payments: (ledger['payments'] as num).toDouble(),
       receivables: (ledger['receivables'] as num).toDouble(),
       payables: (ledger['payables'] as num).toDouble(),
+      cashIn: cashIn,
+      cashOut: cashOut,
+      cashBalance: cashIn - cashOut,
     );
   }
 
@@ -774,13 +968,21 @@ class StationDatabase {
         'purchase_id': purchaseId,
       });
       if (paidAmount > 0) {
-        await txn.insert('ledger_transactions', {
+        final paymentId = await txn.insert('ledger_transactions', {
           'account_id': supplierId,
           'entry_type': 'payment',
           'amount': paidAmount,
           'memo': 'دفعة عند تسجيل فاتورة الوقود',
           'created_at': createdAt,
           'purchase_id': purchaseId,
+        });
+        await txn.insert('cash_transactions', {
+          'direction': 'out',
+          'amount': paidAmount,
+          'source_type': 'payment',
+          'memo': 'دفعة عند تسجيل فاتورة الوقود',
+          'created_at': createdAt,
+          'ledger_transaction_id': paymentId,
         });
       }
     });
@@ -1020,10 +1222,36 @@ class StationDatabase {
       }
 
       if (expenses > 0) {
-        await txn.insert('expense_entries', {
+        final expenseId = await txn.insert('expense_entries', {
           'category': 'مصروفات الوردية',
           'amount': expenses,
           'memo': 'مصروفات الوردية #$shiftId',
+          'created_at': DateTime.now().toIso8601String(),
+          'shift_id': shiftId,
+        });
+        await txn.insert('cash_transactions', {
+          'direction': 'in',
+          'amount': cashCollected + expenses,
+          'source_type': 'shift',
+          'memo': 'تحصيل نقدي للوردية #$shiftId',
+          'created_at': DateTime.now().toIso8601String(),
+          'shift_id': shiftId,
+        });
+        await txn.insert('cash_transactions', {
+          'direction': 'out',
+          'amount': expenses,
+          'source_type': 'shift_expense',
+          'memo': 'مصروفات الوردية #$shiftId',
+          'created_at': DateTime.now().toIso8601String(),
+          'shift_id': shiftId,
+          'expense_id': expenseId,
+        });
+      } else if (cashCollected > 0) {
+        await txn.insert('cash_transactions', {
+          'direction': 'in',
+          'amount': cashCollected,
+          'source_type': 'shift',
+          'memo': 'تحصيل نقدي للوردية #$shiftId',
           'created_at': DateTime.now().toIso8601String(),
           'shift_id': shiftId,
         });
@@ -2511,6 +2739,7 @@ class AccountsTab extends StatefulWidget {
 class _AccountsTabState extends State<AccountsTab> {
   List<LedgerAccount> _accounts = [];
   List<ExpenseEntry> _expenses = [];
+  List<CashTransaction> _cashTransactions = [];
   AccountingSummary? _summary;
   bool _loading = true;
   String? _loadError;
@@ -2533,11 +2762,14 @@ class _AccountsTabState extends State<AccountsTab> {
       );
       final summary = await StationDatabase.instance.getAccountingSummary();
       final expenses = await StationDatabase.instance.getRecentExpenses();
+      final cashTransactions =
+          await StationDatabase.instance.getRecentCashTransactions();
       if (!mounted) return;
       setState(() {
         _accounts = accounts;
         _summary = summary;
         _expenses = expenses;
+        _cashTransactions = cashTransactions;
         _loading = false;
       });
     } catch (error) {
@@ -2799,6 +3031,60 @@ class _AccountsTabState extends State<AccountsTab> {
     }
   }
 
+  Future<void> _addOpeningCash() async {
+    final formKey = GlobalKey<FormState>();
+    final amountController = TextEditingController();
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('الرصيد الافتتاحي للصندوق'),
+          content: Form(
+            key: formKey,
+            child: TextFormField(
+              controller: amountController,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(labelText: 'الرصيد النقدي الحالي'),
+              validator: (value) {
+                final amount = double.tryParse(value?.trim() ?? '');
+                if (amount == null || !amount.isFinite || amount <= 0) {
+                  return 'أدخل مبلغاً أكبر من صفر';
+                }
+                return null;
+              },
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('إلغاء'),
+            ),
+            FilledButton(
+              onPressed: () {
+                if (formKey.currentState!.validate()) {
+                  Navigator.pop(dialogContext, true);
+                }
+              },
+              child: const Text('حفظ'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+      await StationDatabase.instance.recordOpeningCash(
+        double.parse(amountController.text.trim()),
+      );
+      await _loadAccounts();
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('تعذر تسجيل رصيد الصندوق: $error')),
+      );
+    } finally {
+      amountController.dispose();
+    }
+  }
+
   String _entryLabel(String entryType) {
     switch (entryType) {
       case 'opening':
@@ -2813,6 +3099,25 @@ class _AccountsTabState extends State<AccountsTab> {
         return 'سداد';
       default:
         return entryType;
+    }
+  }
+
+  String _cashSourceLabel(String sourceType) {
+    switch (sourceType) {
+      case 'opening':
+        return 'رصيد افتتاحي';
+      case 'shift':
+        return 'تحصيل وردية';
+      case 'shift_expense':
+        return 'مصروف وردية';
+      case 'receipt':
+        return 'تحصيل عميل';
+      case 'payment':
+        return 'سداد مورد';
+      case 'expense':
+        return 'مصروف';
+      default:
+        return sourceType;
     }
   }
 
@@ -2946,6 +3251,14 @@ class _AccountsTabState extends State<AccountsTab> {
                       _addExpense();
                     },
                   ),
+                  ListTile(
+                    leading: const Icon(Icons.account_balance_wallet_outlined),
+                    title: const Text('تسجيل رصيد افتتاحي للصندوق'),
+                    onTap: () {
+                      Navigator.pop(context);
+                      _addOpeningCash();
+                    },
+                  ),
                 ],
               ),
             ),
@@ -2988,6 +3301,9 @@ class _AccountsTabState extends State<AccountsTab> {
                             _summaryCard('مدفوعات الموردين', summary.payments, Icons.outbox),
                             _summaryCard('ذمم العملاء', summary.receivables, Icons.people_outline),
                             _summaryCard('ذمم الموردين', summary.payables, Icons.local_shipping),
+                            _summaryCard('داخل الصندوق', summary.cashIn, Icons.south_west),
+                            _summaryCard('خارج الصندوق', summary.cashOut, Icons.north_east),
+                            _summaryCard('رصيد الصندوق', summary.cashBalance, Icons.account_balance_wallet),
                           ],
                         ),
                       const SizedBox(height: 8),
@@ -3000,6 +3316,34 @@ class _AccountsTabState extends State<AccountsTab> {
                               title: Text(expense.category),
                               subtitle: Text(
                                 expense.memo.isEmpty ? expense.createdAt : expense.memo,
+                              ),
+                      const SizedBox(height: 8),
+                      Text('حركة الصندوق', style: Theme.of(context).textTheme.titleLarge),
+                      if (_cashTransactions.isEmpty)
+                        const ListTile(title: Text('لا توجد حركات نقدية مسجلة')),
+                      ..._cashTransactions.take(20).map(
+                                (transaction) => ListTile(
+                                  leading: Icon(
+                                    transaction.direction == 'in'
+                                        ? Icons.south_west
+                                        : Icons.north_east,
+                                    color: transaction.direction == 'in'
+                                        ? Colors.green.shade800
+                                        : Colors.red.shade700,
+                                  ),
+                                  title: Text(
+                                    transaction.memo.isEmpty
+                                        ? _cashSourceLabel(transaction.sourceType)
+                                        : '${_cashSourceLabel(transaction.sourceType)} - ${transaction.memo}',
+                                  ),
+                                  subtitle: Text(
+                                    DateTime.tryParse(transaction.createdAt)?.toLocal().toString() ??
+                                        transaction.createdAt,
+                                  ),
+                                  trailing: Text(
+                                    '${transaction.direction == 'in' ? '+' : '-'}${transaction.amount.toStringAsFixed(2)}',
+                                  ),
+                                ),
                               ),
                               trailing: Text(expense.amount.toStringAsFixed(2)),
                             ),
