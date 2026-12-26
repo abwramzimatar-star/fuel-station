@@ -29,6 +29,7 @@ class FuelShiftApp extends StatelessWidget {
 
 class NozzleRecord {
   final int id;
+  final int stationId;
   final String title;
   final String fuelType;
   final double pricePerLiter;
@@ -37,6 +38,7 @@ class NozzleRecord {
 
   const NozzleRecord({
     required this.id,
+    required this.stationId,
     required this.title,
     required this.fuelType,
     required this.pricePerLiter,
@@ -47,6 +49,8 @@ class NozzleRecord {
 
 class ShiftSummary {
   final int id;
+  final int stationId;
+  final String stationName;
   final String workerName;
   final String openedAt;
   final String closedAt;
@@ -59,6 +63,8 @@ class ShiftSummary {
 
   const ShiftSummary({
     required this.id,
+    required this.stationId,
+    required this.stationName,
     required this.workerName,
     required this.openedAt,
     required this.closedAt,
@@ -94,6 +100,7 @@ class ShiftNozzleDetail {
 }
 
 class StockMovement {
+  final int stationId;
   final String fuelType;
   final String movementType;
   final double liters;
@@ -102,8 +109,12 @@ class StockMovement {
   final String createdAt;
   final String? supplier;
   final String? invoiceNumber;
+  final int? transferId;
+  final String? transferFrom;
+  final String? transferTo;
 
   const StockMovement({
+    required this.stationId,
     required this.fuelType,
     required this.movementType,
     required this.liters,
@@ -112,6 +123,42 @@ class StockMovement {
     required this.createdAt,
     this.supplier,
     this.invoiceNumber,
+    this.transferId,
+    this.transferFrom,
+    this.transferTo,
+  });
+}
+
+class StationRecord {
+  final int id;
+  final String name;
+
+  const StationRecord({required this.id, required this.name});
+}
+
+class InventoryTransfer {
+  final int id;
+  final int sourceStationId;
+  final String sourceStation;
+  final int destinationStationId;
+  final String destinationStation;
+  final String fuelType;
+  final double liters;
+  final double unitCost;
+  final String memo;
+  final String createdAt;
+
+  const InventoryTransfer({
+    required this.id,
+    required this.sourceStationId,
+    required this.sourceStation,
+    required this.destinationStationId,
+    required this.destinationStation,
+    required this.fuelType,
+    required this.liters,
+    required this.unitCost,
+    required this.memo,
+    required this.createdAt,
   });
 }
 
@@ -160,6 +207,7 @@ class ExpenseEntry {
 }
 
 class CashTransaction {
+  final int stationId;
   final String direction;
   final double amount;
   final String sourceType;
@@ -167,6 +215,7 @@ class CashTransaction {
   final String createdAt;
 
   const CashTransaction({
+    required this.stationId,
     required this.direction,
     required this.amount,
     required this.sourceType,
@@ -223,11 +272,12 @@ class StationDatabase {
     final dbPath = p.join(await getDatabasesPath(), 'fuel_station.db');
     return openDatabase(
       dbPath,
-      version: 6,
+      version: 7,
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
       onCreate: (db, version) async {
+        await _createStations(db);
         await _createTables(db);
         await _createInventoryTables(db);
         await _createLedgerTables(db);
@@ -271,14 +321,132 @@ class StationDatabase {
           await _createCashTables(db);
           await _backfillCash(db);
         }
+        if (oldVersion < 7) {
+          await _migrateToMultiStation(db);
+        }
       },
     );
+  }
+
+  Future<void> _createStations(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS stations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL
+      )
+    ''');
+    const names = [
+      'محطة البيروك قش',
+      'محطة درفات',
+      'محطة خطر',
+      'محطة نشطون',
+    ];
+    for (var i = 0; i < names.length; i++) {
+      await db.insert(
+        'stations',
+        {
+          'id': i + 1,
+          'name': names[i],
+          'created_at': DateTime.now().toIso8601String(),
+        },
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+    }
+  }
+
+  Future<void> _migrateToMultiStation(DatabaseExecutor db) async {
+    await _createStations(db);
+    for (final table in [
+      'nozzles',
+      'shift_closures',
+      'fuel_purchases',
+      'expense_entries',
+      'cash_transactions',
+    ]) {
+      final columns = await db.rawQuery('PRAGMA table_info($table)');
+      if (!columns.any((column) => column['name'] == 'station_id')) {
+        await db.execute(
+          'ALTER TABLE $table ADD COLUMN station_id INTEGER NOT NULL DEFAULT 1',
+        );
+      }
+    }
+
+    await db.execute('DROP INDEX IF EXISTS idx_inventory_movements_fuel_type');
+    await db.execute('ALTER TABLE inventory_movements RENAME TO inventory_movements_v6');
+    await _createTransferTables(db);
+    await db.execute('''
+      CREATE TABLE inventory_movements (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        station_id INTEGER NOT NULL DEFAULT 1,
+        fuel_type TEXT NOT NULL,
+        movement_type TEXT NOT NULL CHECK (
+          movement_type IN ('opening', 'purchase', 'sale', 'transfer_in', 'transfer_out')
+        ),
+        liters REAL NOT NULL,
+        unit_cost REAL NOT NULL DEFAULT 0,
+        amount REAL NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        purchase_id INTEGER,
+        shift_id INTEGER,
+        transfer_id INTEGER,
+        FOREIGN KEY (purchase_id) REFERENCES fuel_purchases (id) ON DELETE RESTRICT,
+        FOREIGN KEY (shift_id) REFERENCES shift_closures (id) ON DELETE CASCADE,
+        FOREIGN KEY (transfer_id) REFERENCES inventory_transfers (id) ON DELETE CASCADE,
+        UNIQUE (shift_id, station_id, fuel_type, movement_type)
+      )
+    ''');
+    await db.execute('''
+      INSERT INTO inventory_movements
+        (id, station_id, fuel_type, movement_type, liters, unit_cost, amount, created_at, purchase_id, shift_id)
+      SELECT id, 1, fuel_type, movement_type, liters, unit_cost, amount, created_at, purchase_id, shift_id
+      FROM inventory_movements_v6
+    ''');
+    await db.execute('DROP TABLE inventory_movements_v6');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_inventory_movements_station_fuel
+      ON inventory_movements (station_id, fuel_type)
+    ''');
+    await db.execute('''
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_opening_by_station
+      ON cash_transactions (station_id) WHERE source_type = 'opening'
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_cash_transactions_station_date
+      ON cash_transactions (station_id, created_at DESC)
+    ''');
+  }
+
+  Future<void> _createTransferTables(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS inventory_transfers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_station_id INTEGER NOT NULL,
+        destination_station_id INTEGER NOT NULL,
+        memo TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        CHECK (source_station_id != destination_station_id),
+        FOREIGN KEY (source_station_id) REFERENCES stations (id),
+        FOREIGN KEY (destination_station_id) REFERENCES stations (id)
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS inventory_transfer_details (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        transfer_id INTEGER NOT NULL,
+        fuel_type TEXT NOT NULL,
+        liters REAL NOT NULL CHECK (liters > 0),
+        unit_cost REAL NOT NULL CHECK (unit_cost >= 0),
+        FOREIGN KEY (transfer_id) REFERENCES inventory_transfers (id) ON DELETE CASCADE
+      )
+    ''');
   }
 
   Future<void> _createInventoryTables(DatabaseExecutor db) async {
     await db.execute('''
       CREATE TABLE IF NOT EXISTS fuel_purchases (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        station_id INTEGER NOT NULL DEFAULT 1,
         supplier TEXT NOT NULL,
         invoice_number TEXT NOT NULL DEFAULT '',
         fuel_type TEXT NOT NULL,
@@ -288,24 +456,30 @@ class StationDatabase {
         created_at TEXT NOT NULL
       )
     ''');
+    await _createTransferTables(db);
     await db.execute('''
       CREATE TABLE IF NOT EXISTS inventory_movements (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        station_id INTEGER NOT NULL DEFAULT 1,
         fuel_type TEXT NOT NULL,
-        movement_type TEXT NOT NULL CHECK (movement_type IN ('opening', 'purchase', 'sale')),
+        movement_type TEXT NOT NULL CHECK (
+          movement_type IN ('opening', 'purchase', 'sale', 'transfer_in', 'transfer_out')
+        ),
         liters REAL NOT NULL,
         unit_cost REAL NOT NULL DEFAULT 0,
         amount REAL NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         purchase_id INTEGER,
         shift_id INTEGER,
+        transfer_id INTEGER,
         FOREIGN KEY (purchase_id) REFERENCES fuel_purchases (id) ON DELETE RESTRICT,
         FOREIGN KEY (shift_id) REFERENCES shift_closures (id) ON DELETE CASCADE,
-        UNIQUE (shift_id, fuel_type, movement_type)
+        FOREIGN KEY (transfer_id) REFERENCES inventory_transfers (id) ON DELETE CASCADE,
+        UNIQUE (shift_id, station_id, fuel_type, movement_type)
       )
     ''');
     await db.execute(
-      'CREATE INDEX IF NOT EXISTS idx_inventory_movements_fuel_type ON inventory_movements (fuel_type)',
+      'CREATE INDEX IF NOT EXISTS idx_inventory_movements_station_fuel ON inventory_movements (station_id, fuel_type)',
     );
   }
 
@@ -339,6 +513,7 @@ class StationDatabase {
     await db.execute('''
       CREATE TABLE IF NOT EXISTS expense_entries (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        station_id INTEGER NOT NULL DEFAULT 1,
         category TEXT NOT NULL,
         amount REAL NOT NULL CHECK (amount > 0),
         memo TEXT NOT NULL DEFAULT '',
@@ -356,6 +531,7 @@ class StationDatabase {
     await db.execute('''
       CREATE TABLE IF NOT EXISTS cash_transactions (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        station_id INTEGER NOT NULL DEFAULT 1,
         direction TEXT NOT NULL CHECK (direction IN ('in', 'out')),
         amount REAL NOT NULL CHECK (amount > 0),
         source_type TEXT NOT NULL,
@@ -372,6 +548,14 @@ class StationDatabase {
     await db.execute(
       'CREATE INDEX IF NOT EXISTS idx_cash_transactions_created_at ON cash_transactions (created_at DESC)',
     );
+    await db.execute('''
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_cash_opening_by_station
+      ON cash_transactions (station_id) WHERE source_type = 'opening'
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_cash_transactions_station_date
+      ON cash_transactions (station_id, created_at DESC)
+    ''');
   }
 
   Future<void> _backfillCash(DatabaseExecutor db) async {
@@ -498,6 +682,19 @@ class StationDatabase {
     }
   }
 
+  Future<List<StationRecord>> getStations() async {
+    final db = await database;
+    final rows = await db.query('stations', orderBy: 'id ASC');
+    return rows
+        .map(
+          (row) => StationRecord(
+            id: row['id'] as int,
+            name: row['name'] as String,
+          ),
+        )
+        .toList();
+  }
+
   Future<int> _ensureLedgerAccount(
     DatabaseExecutor db, {
     required String name,
@@ -617,6 +814,7 @@ class StationDatabase {
 
   Future<void> addLedgerTransaction({
     required int accountId,
+    required int stationId,
     required String entryType,
     required double amount,
     required String memo,
@@ -666,6 +864,7 @@ class StationDatabase {
       });
       if (entryType == 'receipt' || entryType == 'payment') {
         await txn.insert('cash_transactions', {
+          'station_id': stationId,
           'direction': entryType == 'receipt' ? 'in' : 'out',
           'amount': amount,
           'source_type': entryType,
@@ -678,6 +877,7 @@ class StationDatabase {
   }
 
   Future<void> addExpense({
+    required int stationId,
     required String category,
     required double amount,
     required String memo,
@@ -689,12 +889,14 @@ class StationDatabase {
     await db.transaction((txn) async {
       final createdAt = DateTime.now().toIso8601String();
       final expenseId = await txn.insert('expense_entries', {
+        'station_id': stationId,
         'category': category.trim(),
         'amount': amount,
         'memo': memo.trim(),
         'created_at': createdAt,
       });
       await txn.insert('cash_transactions', {
+        'station_id': stationId,
         'direction': 'out',
         'amount': amount,
         'source_type': 'expense',
@@ -705,7 +907,10 @@ class StationDatabase {
     });
   }
 
-  Future<void> recordOpeningCash(double amount) async {
+  Future<void> recordOpeningCash({
+    required int stationId,
+    required double amount,
+  }) async {
     if (!amount.isFinite || amount <= 0) {
       throw ArgumentError('الرصيد الافتتاحي للصندوق يجب أن يكون أكبر من صفر');
     }
@@ -714,13 +919,15 @@ class StationDatabase {
       final existing = await txn.query(
         'cash_transactions',
         columns: ['id'],
-        where: "source_type = 'opening'",
+        where: "source_type = 'opening' AND station_id = ?",
+        whereArgs: [stationId],
         limit: 1,
       );
       if (existing.isNotEmpty) {
         throw StateError('تم تسجيل رصيد افتتاحي للصندوق مسبقاً');
       }
       await txn.insert('cash_transactions', {
+        'station_id': stationId,
         'direction': 'in',
         'amount': amount,
         'source_type': 'opening',
@@ -730,9 +937,15 @@ class StationDatabase {
     });
   }
 
-  Future<List<ExpenseEntry>> getRecentExpenses() async {
+  Future<List<ExpenseEntry>> getRecentExpenses({int? stationId}) async {
     final db = await database;
-    final rows = await db.query('expense_entries', orderBy: 'id DESC', limit: 50);
+    final rows = await db.query(
+      'expense_entries',
+      where: stationId == null ? null : 'station_id = ?',
+      whereArgs: stationId == null ? null : [stationId],
+      orderBy: 'id DESC',
+      limit: 50,
+    );
     return rows
         .map(
           (row) => ExpenseEntry(
@@ -745,16 +958,21 @@ class StationDatabase {
         .toList();
   }
 
-  Future<List<CashTransaction>> getRecentCashTransactions() async {
+  Future<List<CashTransaction>> getRecentCashTransactions({
+    required int stationId,
+  }) async {
     final db = await database;
     final rows = await db.query(
       'cash_transactions',
+      where: 'station_id = ?',
+      whereArgs: [stationId],
       orderBy: 'id DESC',
       limit: 50,
     );
     return rows
         .map(
           (row) => CashTransaction(
+            stationId: row['station_id'] as int,
             direction: row['direction'] as String,
             amount: (row['amount'] as num).toDouble(),
             sourceType: row['source_type'] as String,
@@ -765,29 +983,37 @@ class StationDatabase {
         .toList();
   }
 
-  Future<AccountingSummary> getAccountingSummary() async {
+  Future<AccountingSummary> getAccountingSummary({int? stationId}) async {
     final db = await database;
+    final stationFilter = stationId == null ? '' : 'WHERE station_id = ?';
+    final stationArgs = stationId == null ? null : [stationId];
     final shiftRows = await db.rawQuery('''
       SELECT COALESCE(SUM(total_amount), 0) AS sales,
              COALESCE(SUM(credit_sales), 0) AS credit_sales,
              0 AS expenses
       FROM shift_closures
-    ''');
+      $stationFilter
+    ''', stationArgs);
     final expenseRows = await db.rawQuery(
-      'SELECT COALESCE(SUM(amount), 0) AS expenses FROM expense_entries',
+      'SELECT COALESCE(SUM(amount), 0) AS expenses FROM expense_entries $stationFilter',
+      stationArgs,
     );
     final cashRows = await db.rawQuery('''
       SELECT
         COALESCE(SUM(CASE WHEN direction = 'in' THEN amount ELSE 0 END), 0) AS cash_in,
-        COALESCE(SUM(CASE WHEN direction = 'out' THEN amount ELSE 0 END), 0) AS cash_out
+        COALESCE(SUM(CASE WHEN direction = 'out' THEN amount ELSE 0 END), 0) AS cash_out,
+        COALESCE(SUM(CASE WHEN source_type = 'receipt' THEN amount ELSE 0 END), 0) AS receipts,
+        COALESCE(SUM(CASE WHEN source_type = 'payment' THEN amount ELSE 0 END), 0) AS payments
       FROM cash_transactions
-    ''');
+      $stationFilter
+    ''', stationArgs);
+    final purchaseRows = await db.rawQuery(
+      'SELECT COALESCE(SUM(total_cost), 0) AS purchases FROM fuel_purchases $stationFilter',
+      stationArgs,
+    );
     final ledgerRows = await db.rawQuery('''
       SELECT
-        COALESCE(SUM(CASE WHEN t.entry_type = 'purchase' THEN t.amount ELSE 0 END), 0) AS purchases,
         COALESCE(SUM(CASE WHEN t.entry_type = 'credit_sale' AND t.shift_id IS NULL THEN t.amount ELSE 0 END), 0) AS manual_credit_sales,
-        COALESCE(SUM(CASE WHEN t.entry_type = 'receipt' THEN t.amount ELSE 0 END), 0) AS receipts,
-        COALESCE(SUM(CASE WHEN t.entry_type = 'payment' THEN t.amount ELSE 0 END), 0) AS payments,
         COALESCE(SUM(CASE WHEN a.type = 'customer' AND t.entry_type IN ('opening', 'credit_sale') THEN t.amount
                            WHEN a.type = 'customer' AND t.entry_type = 'receipt' THEN -t.amount ELSE 0 END), 0) AS receivables,
         COALESCE(SUM(CASE WHEN a.type = 'supplier' AND t.entry_type IN ('opening', 'purchase') THEN t.amount
@@ -805,10 +1031,10 @@ class StationDatabase {
           (ledger['manual_credit_sales'] as num).toDouble(),
       creditSales: (shifts['credit_sales'] as num).toDouble() +
           (ledger['manual_credit_sales'] as num).toDouble(),
-      purchases: (ledger['purchases'] as num).toDouble(),
+      purchases: (purchaseRows.first['purchases'] as num).toDouble(),
       expenses: (expenseRows.first['expenses'] as num).toDouble(),
-      receipts: (ledger['receipts'] as num).toDouble(),
-      payments: (ledger['payments'] as num).toDouble(),
+      receipts: (cash['receipts'] as num).toDouble(),
+      payments: (cash['payments'] as num).toDouble(),
       receivables: (ledger['receivables'] as num).toDouble(),
       payables: (ledger['payables'] as num).toDouble(),
       cashIn: cashIn,
@@ -821,6 +1047,7 @@ class StationDatabase {
     await db.execute('''
       CREATE TABLE nozzles (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        station_id INTEGER NOT NULL DEFAULT 1,
         title TEXT NOT NULL,
         fuel_type TEXT NOT NULL,
         price_per_liter REAL NOT NULL,
@@ -832,6 +1059,7 @@ class StationDatabase {
     await db.execute('''
       CREATE TABLE shift_closures (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
+        station_id INTEGER NOT NULL DEFAULT 1,
         worker_name TEXT NOT NULL,
         opened_at TEXT NOT NULL,
         closed_at TEXT NOT NULL,
@@ -872,13 +1100,16 @@ class StationDatabase {
     }
   }
 
-  Future<Map<String, double>> getFuelStockBalances() async {
+  Future<Map<String, double>> getFuelStockBalances({
+    required int stationId,
+  }) async {
     final db = await database;
     final rows = await db.rawQuery('''
       SELECT fuel_type, SUM(liters) AS balance
       FROM inventory_movements
+      WHERE station_id = ?
       GROUP BY fuel_type
-    ''');
+    ''', [stationId]);
     return {
       for (final row in rows)
         row['fuel_type'] as String:
@@ -886,18 +1117,26 @@ class StationDatabase {
     };
   }
 
-  Future<List<StockMovement>> getRecentInventoryMovements() async {
+  Future<List<StockMovement>> getRecentInventoryMovements({
+    required int stationId,
+  }) async {
     final db = await database;
     final rows = await db.rawQuery('''
       SELECT m.fuel_type, m.movement_type, m.liters, m.unit_cost, m.amount,
-             m.created_at, p.supplier, p.invoice_number
+             m.created_at, m.station_id, p.supplier, p.invoice_number,
+             m.transfer_id, src.name AS transfer_from, dst.name AS transfer_to
       FROM inventory_movements m
       LEFT JOIN fuel_purchases p ON p.id = m.purchase_id
+      LEFT JOIN inventory_transfers t ON t.id = m.transfer_id
+      LEFT JOIN stations src ON src.id = t.source_station_id
+      LEFT JOIN stations dst ON dst.id = t.destination_station_id
+      WHERE m.station_id = ?
       ORDER BY m.id DESC
       LIMIT 50
-    ''');
+    ''', [stationId]);
     return rows.map((row) {
       return StockMovement(
+        stationId: row['station_id'] as int,
         fuelType: row['fuel_type'] as String,
         movementType: row['movement_type'] as String,
         liters: (row['liters'] as num).toDouble(),
@@ -906,11 +1145,132 @@ class StationDatabase {
         createdAt: row['created_at'] as String,
         supplier: row['supplier'] as String?,
         invoiceNumber: row['invoice_number'] as String?,
+        transferId: row['transfer_id'] as int?,
+        transferFrom: row['transfer_from'] as String?,
+        transferTo: row['transfer_to'] as String?,
       );
     }).toList();
   }
 
+  Future<int> createInventoryTransfer({
+    required int sourceStationId,
+    required int destinationStationId,
+    required String fuelType,
+    required double liters,
+    required String memo,
+  }) async {
+    if (sourceStationId == destinationStationId ||
+        fuelType.trim().isEmpty ||
+        !liters.isFinite ||
+        liters <= 0) {
+      throw ArgumentError('بيانات سند التحويل غير صالحة');
+    }
+    final db = await database;
+    return db.transaction((txn) async {
+      final stations = await txn.query(
+        'stations',
+        columns: ['id'],
+        where: 'id IN (?, ?)',
+        whereArgs: [sourceStationId, destinationStationId],
+      );
+      if (stations.length != 2) throw StateError('إحدى المحطتين غير موجودة');
+      final stockRows = await txn.rawQuery(
+        '''
+        SELECT COALESCE(SUM(liters), 0) AS balance
+        FROM inventory_movements
+        WHERE station_id = ? AND fuel_type = ?
+        ''',
+        [sourceStationId, fuelType.trim()],
+      );
+      final balance = (stockRows.first['balance'] as num).toDouble();
+      if (liters > balance) {
+        throw ArgumentError('كمية التحويل أكبر من مخزون المحطة المرسلة');
+      }
+      final costRows = await txn.rawQuery(
+        '''
+        SELECT
+          COALESCE(SUM(CASE WHEN liters > 0 THEN liters * unit_cost ELSE 0 END), 0) AS total_cost,
+          COALESCE(SUM(CASE WHEN liters > 0 THEN liters ELSE 0 END), 0) AS total_liters
+        FROM inventory_movements
+        WHERE station_id = ? AND fuel_type = ?
+        ''',
+        [sourceStationId, fuelType.trim()],
+      );
+      final totalLiters = (costRows.first['total_liters'] as num).toDouble();
+      final totalCost = (costRows.first['total_cost'] as num).toDouble();
+      final unitCost = totalLiters == 0 ? 0.0 : totalCost / totalLiters;
+      if (!unitCost.isFinite) throw ArgumentError('تعذر احتساب تكلفة الوقود');
+
+      final createdAt = DateTime.now().toIso8601String();
+      final transferId = await txn.insert('inventory_transfers', {
+        'source_station_id': sourceStationId,
+        'destination_station_id': destinationStationId,
+        'memo': memo.trim(),
+        'created_at': createdAt,
+      });
+      await txn.insert('inventory_transfer_details', {
+        'transfer_id': transferId,
+        'fuel_type': fuelType.trim(),
+        'liters': liters,
+        'unit_cost': unitCost,
+      });
+      await txn.insert('inventory_movements', {
+        'station_id': sourceStationId,
+        'fuel_type': fuelType.trim(),
+        'movement_type': 'transfer_out',
+        'liters': -liters,
+        'unit_cost': unitCost,
+        'amount': liters * unitCost,
+        'created_at': createdAt,
+        'transfer_id': transferId,
+      });
+      await txn.insert('inventory_movements', {
+        'station_id': destinationStationId,
+        'fuel_type': fuelType.trim(),
+        'movement_type': 'transfer_in',
+        'liters': liters,
+        'unit_cost': unitCost,
+        'amount': liters * unitCost,
+        'created_at': createdAt,
+        'transfer_id': transferId,
+      });
+      return transferId;
+    });
+  }
+
+  Future<List<InventoryTransfer>> getRecentInventoryTransfers() async {
+    final db = await database;
+    final rows = await db.rawQuery('''
+      SELECT t.id, t.source_station_id, src.name AS source_station,
+             t.destination_station_id, dst.name AS destination_station,
+             d.fuel_type, d.liters, d.unit_cost, t.memo, t.created_at
+      FROM inventory_transfers t
+      JOIN stations src ON src.id = t.source_station_id
+      JOIN stations dst ON dst.id = t.destination_station_id
+      JOIN inventory_transfer_details d ON d.transfer_id = t.id
+      ORDER BY t.id DESC
+      LIMIT 50
+    ''');
+    return rows
+        .map(
+          (row) => InventoryTransfer(
+            id: row['id'] as int,
+            sourceStationId: row['source_station_id'] as int,
+            sourceStation: row['source_station'] as String,
+            destinationStationId: row['destination_station_id'] as int,
+            destinationStation: row['destination_station'] as String,
+            fuelType: row['fuel_type'] as String,
+            liters: (row['liters'] as num).toDouble(),
+            unitCost: (row['unit_cost'] as num).toDouble(),
+            memo: row['memo'] as String,
+            createdAt: row['created_at'] as String,
+          ),
+        )
+        .toList();
+  }
+
   Future<void> addFuelPurchase({
+    required int stationId,
     required String supplier,
     required String invoiceNumber,
     required String fuelType,
@@ -937,6 +1297,7 @@ class StationDatabase {
     await db.transaction((txn) async {
       final createdAt = DateTime.now().toIso8601String();
       final purchaseId = await txn.insert('fuel_purchases', {
+        'station_id': stationId,
         'supplier': supplier.trim(),
         'invoice_number': invoiceNumber.trim(),
         'fuel_type': fuelType.trim(),
@@ -946,6 +1307,7 @@ class StationDatabase {
         'created_at': createdAt,
       });
       await txn.insert('inventory_movements', {
+        'station_id': stationId,
         'fuel_type': fuelType.trim(),
         'movement_type': 'purchase',
         'liters': liters,
@@ -977,6 +1339,7 @@ class StationDatabase {
           'purchase_id': purchaseId,
         });
         await txn.insert('cash_transactions', {
+          'station_id': stationId,
           'direction': 'out',
           'amount': paidAmount,
           'source_type': 'payment',
@@ -989,6 +1352,7 @@ class StationDatabase {
   }
 
   Future<void> recordOpeningStock({
+    required int stationId,
     required String fuelType,
     required double liters,
   }) async {
@@ -1000,14 +1364,15 @@ class StationDatabase {
       final existing = await txn.query(
         'inventory_movements',
         columns: ['id'],
-        where: 'fuel_type = ?',
-        whereArgs: [fuelType.trim()],
+        where: 'fuel_type = ? AND station_id = ?',
+        whereArgs: [fuelType.trim(), stationId],
         limit: 1,
       );
       if (existing.isNotEmpty) {
         throw StateError('تم تسجيل حركة لهذا النوع من الوقود مسبقاً');
       }
       await txn.insert('inventory_movements', {
+        'station_id': stationId,
         'fuel_type': fuelType.trim(),
         'movement_type': 'opening',
         'liters': liters,
@@ -1016,17 +1381,29 @@ class StationDatabase {
     });
   }
 
-  Future<List<NozzleRecord>> getNozzles({bool onlyActive = false}) async {
+  Future<List<NozzleRecord>> getNozzles({
+    bool onlyActive = false,
+    int? stationId,
+  }) async {
     final db = await database;
+    final filters = <String>[];
+    final whereArgs = <Object?>[];
+    if (onlyActive) filters.add('is_active = 1');
+    if (stationId != null) {
+      filters.add('station_id = ?');
+      whereArgs.add(stationId);
+    }
     final rows = await db.query(
       'nozzles',
-      where: onlyActive ? 'is_active = 1' : null,
+      where: filters.isEmpty ? null : filters.join(' AND '),
+      whereArgs: whereArgs.isEmpty ? null : whereArgs,
       orderBy: 'id ASC',
     );
     return rows.map((row) {
       final rawPrev = row['previous_reading'];
       return NozzleRecord(
         id: row['id'] as int,
+        stationId: row['station_id'] as int,
         title: row['title'] as String,
         fuelType: row['fuel_type'] as String,
         pricePerLiter: (row['price_per_liter'] as num).toDouble(),
@@ -1037,6 +1414,7 @@ class StationDatabase {
   }
 
   Future<void> addNozzle({
+    required int stationId,
     required String title,
     required String fuelType,
     required double pricePerLiter,
@@ -1044,6 +1422,7 @@ class StationDatabase {
   }) async {
     final db = await database;
     await db.insert('nozzles', {
+      'station_id': stationId,
       'title': title.trim(),
       'fuel_type': fuelType.trim(),
       'price_per_liter': pricePerLiter,
@@ -1054,6 +1433,7 @@ class StationDatabase {
 
   Future<void> updateNozzle({
     required int id,
+    required int stationId,
     required String title,
     required String fuelType,
     required double pricePerLiter,
@@ -1064,6 +1444,7 @@ class StationDatabase {
     await db.update(
       'nozzles',
       {
+        'station_id': stationId,
         'title': title.trim(),
         'fuel_type': fuelType.trim(),
         'price_per_liter': pricePerLiter,
@@ -1076,6 +1457,7 @@ class StationDatabase {
   }
 
   Future<void> closeShiftAndCarryForward({
+    required int stationId,
     required String workerName,
     required String creditCustomerName,
     required String openedAt,
@@ -1177,6 +1559,7 @@ class StationDatabase {
       }
 
       final shiftId = await txn.insert('shift_closures', {
+        'station_id': stationId,
         'worker_name': workerName.trim().isEmpty ? 'عامل الوردية' : workerName.trim(),
         'opened_at': openedAt,
         'closed_at': DateTime.now().toIso8601String(),
@@ -1211,6 +1594,7 @@ class StationDatabase {
         final amount = entry.value[1];
         if (liters == 0) continue;
         await txn.insert('inventory_movements', {
+          'station_id': stationId,
           'fuel_type': entry.key,
           'movement_type': 'sale',
           'liters': -liters,
@@ -1223,6 +1607,7 @@ class StationDatabase {
 
       if (expenses > 0) {
         final expenseId = await txn.insert('expense_entries', {
+          'station_id': stationId,
           'category': 'مصروفات الوردية',
           'amount': expenses,
           'memo': 'مصروفات الوردية #$shiftId',
@@ -1230,6 +1615,7 @@ class StationDatabase {
           'shift_id': shiftId,
         });
         await txn.insert('cash_transactions', {
+          'station_id': stationId,
           'direction': 'in',
           'amount': cashCollected + expenses,
           'source_type': 'shift',
@@ -1238,6 +1624,7 @@ class StationDatabase {
           'shift_id': shiftId,
         });
         await txn.insert('cash_transactions', {
+          'station_id': stationId,
           'direction': 'out',
           'amount': expenses,
           'source_type': 'shift_expense',
@@ -1248,6 +1635,7 @@ class StationDatabase {
         });
       } else if (cashCollected > 0) {
         await txn.insert('cash_transactions', {
+          'station_id': stationId,
           'direction': 'in',
           'amount': cashCollected,
           'source_type': 'shift',
@@ -1266,12 +1654,23 @@ class StationDatabase {
     });
   }
 
-  Future<List<ShiftSummary>> getShifts() async {
+  Future<List<ShiftSummary>> getShifts({int? stationId}) async {
     final db = await database;
-    final rows = await db.query('shift_closures', orderBy: 'id DESC');
+    final rows = await db.rawQuery(
+      '''
+      SELECT shifts.*, stations.name AS station_name
+      FROM shift_closures shifts
+      JOIN stations ON stations.id = shifts.station_id
+      ${stationId == null ? '' : 'WHERE shifts.station_id = ?'}
+      ORDER BY shifts.id DESC
+      ''',
+      stationId == null ? null : [stationId],
+    );
     return rows.map((row) {
       return ShiftSummary(
         id: row['id'] as int,
+        stationId: row['station_id'] as int,
+        stationName: row['station_name'] as String,
         workerName: (row['worker_name'] as String?) ?? 'عامل الوردية',
         openedAt: (row['opened_at'] as String?) ?? '',
         closedAt: (row['closed_at'] as String?) ?? '',
@@ -1288,18 +1687,31 @@ class StationDatabase {
   Future<void> deleteShift(int shiftId) async {
     final db = await database;
     await db.transaction((txn) async {
+      final shifts = await txn.query(
+        'shift_closures',
+        columns: ['station_id'],
+        where: 'id = ?',
+        whereArgs: [shiftId],
+      );
+      final stationId = shifts.isEmpty ? 1 : shifts.first['station_id'] as int;
       await txn.delete('shift_nozzle_details', where: 'shift_id = ?', whereArgs: [shiftId]);
       await txn.delete('shift_closures', where: 'id = ?', whereArgs: [shiftId]);
 
-      final nozzles = await txn.query('nozzles', columns: ['id', 'title']);
+      final nozzles = await txn.query(
+        'nozzles',
+        columns: ['id', 'title'],
+        where: 'station_id = ?',
+        whereArgs: [stationId],
+      );
       for (final nozzle in nozzles) {
         final id = nozzle['id'] as int;
         final title = nozzle['title'] as String;
         final remainingDetails = await txn.query(
           'shift_nozzle_details',
           columns: ['current_reading'],
-          where: 'nozzle_title = ?',
-          whereArgs: [title],
+          where: 'nozzle_title = ? AND shift_id IN '
+              '(SELECT id FROM shift_closures WHERE station_id = ?)',
+          whereArgs: [title, stationId],
           orderBy: 'shift_id DESC, id DESC',
           limit: 1,
         );
@@ -1430,6 +1842,8 @@ class OpenShiftTab extends StatefulWidget {
 }
 
 class _OpenShiftTabState extends State<OpenShiftTab> {
+  List<StationRecord> _stations = [];
+  int _selectedStationId = 1;
   List<NozzleRecord> _nozzles = [];
   final Map<int, TextEditingController> _currentControllers = {};
   final Map<int, TextEditingController> _returnControllers = {};
@@ -1448,7 +1862,29 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
   void initState() {
     super.initState();
     _setShiftStartedAt();
-    _loadNozzles();
+    _loadStations();
+  }
+
+  Future<void> _loadStations() async {
+    try {
+      final stations = await StationDatabase.instance.getStations();
+      if (!mounted) return;
+      setState(() {
+        _stations = stations;
+        if (stations.isNotEmpty &&
+            !stations.any((station) => station.id == _selectedStationId)) {
+          _selectedStationId = stations.first.id;
+        }
+      });
+      await _loadNozzles();
+    } catch (error) {
+      debugPrint('Failed to load stations for shift: $error');
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _loadError = 'تعذر تحميل المحطات. تحقق من قاعدة البيانات وحاول مجدداً.';
+      });
+    }
   }
 
   void _setShiftStartedAt() {
@@ -1464,7 +1900,10 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
       _loadError = null;
     });
     try {
-      final nozzles = await StationDatabase.instance.getNozzles(onlyActive: true);
+      final nozzles = await StationDatabase.instance.getNozzles(
+        onlyActive: true,
+        stationId: _selectedStationId,
+      );
       if (!mounted) return;
       final currentReadings = preserveReadings
           ? {
@@ -1698,6 +2137,7 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
     setState(() => _saving = true);
     try {
       await StationDatabase.instance.closeShiftAndCarryForward(
+        stationId: _selectedStationId,
         workerName: worker,
         creditCustomerName: _creditCustomerController.text,
         openedAt: _shiftStartedAt,
@@ -1748,6 +2188,28 @@ class _OpenShiftTabState extends State<OpenShiftTab> {
                 )
               : Column(
               children: [
+                DropdownButtonFormField<int>(
+                  initialValue: _selectedStationId,
+                  decoration: const InputDecoration(
+                    labelText: 'المحطة',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  items: _stations
+                      .map(
+                        (station) => DropdownMenuItem(
+                          value: station.id,
+                          child: Text(station.name),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (stationId) {
+                    if (stationId == null || stationId == _selectedStationId) return;
+                    setState(() => _selectedStationId = stationId);
+                    _loadNozzles(preserveReadings: false);
+                  },
+                ),
+                const SizedBox(height: 8),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 10, 16, 6),
                   child: Column(
@@ -2012,10 +2474,10 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
 
   Future<void> _copyCsv(List<ShiftSummary> shifts) async {
     final buffer = StringBuffer();
-    buffer.writeln('id,worker_name,opened_at,closed_at,total_liters,total_amount,credit_sales,expenses,cash_collected,variance');
+    buffer.writeln('id,station,worker_name,opened_at,closed_at,total_liters,total_amount,credit_sales,expenses,cash_collected,variance');
     for (final s in shifts) {
       buffer.writeln(
-        '${s.id},"${s.workerName.replaceAll('"', '""')}","${s.openedAt}","${s.closedAt}",'
+        '${s.id},"${s.stationName.replaceAll('"', '""')}","${s.workerName.replaceAll('"', '""')}","${s.openedAt}","${s.closedAt}",'
         '${s.totalLiters.toStringAsFixed(2)},${s.totalAmount.toStringAsFixed(2)},'
         '${s.creditSales.toStringAsFixed(2)},${s.expenses.toStringAsFixed(2)},'
         '${s.cashCollected.toStringAsFixed(2)},${s.variance.toStringAsFixed(2)}',
@@ -2034,6 +2496,7 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
           .map(
             (shift) => {
               'id': shift.id,
+              'station': shift.stationName,
               'worker_name': shift.workerName,
               'opened_at': shift.openedAt,
               'closed_at': shift.closedAt,
@@ -2260,6 +2723,7 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
           final filteredShifts = shifts.where((shift) {
             return query.isEmpty ||
                 shift.workerName.toLowerCase().contains(query) ||
+                shift.stationName.toLowerCase().contains(query) ||
                 shift.id.toString().contains(query) ||
                 shift.openedAt.toLowerCase().contains(query);
           }).toList();
@@ -2339,7 +2803,7 @@ class _ShiftsHistoryTabState extends State<ShiftsHistoryTab> {
                             margin: const EdgeInsets.only(bottom: 10),
                             child: ListTile(
                               onTap: () => _openDetails(s),
-                              title: Text('وردية #${s.id} - ${s.workerName}'),
+                              title: Text('وردية #${s.id} - ${s.stationName} - ${s.workerName}'),
                               subtitle: Text(
                                 'اللترات: ${s.totalLiters.toStringAsFixed(1)} | المبيعات: ${s.totalAmount.toStringAsFixed(2)} | آجل: ${s.creditSales.toStringAsFixed(2)} | مصروفات: ${s.expenses.toStringAsFixed(2)}',
                               ),
@@ -2382,9 +2846,12 @@ class InventoryTab extends StatefulWidget {
 }
 
 class _InventoryTabState extends State<InventoryTab> {
+  List<StationRecord> _stations = [];
+  int _selectedStationId = 1;
   List<String> _fuelTypes = [];
   Map<String, double> _balances = {};
   List<StockMovement> _movements = [];
+  List<InventoryTransfer> _transfers = [];
   bool _loading = true;
   String? _loadError;
 
@@ -2400,11 +2867,24 @@ class _InventoryTabState extends State<InventoryTab> {
       _loadError = null;
     });
     try {
-      final nozzles = await StationDatabase.instance.getNozzles();
-      final balances = await StationDatabase.instance.getFuelStockBalances();
-      final movements = await StationDatabase.instance.getRecentInventoryMovements();
+      final stations = await StationDatabase.instance.getStations();
+      if (stations.isNotEmpty &&
+          !stations.any((station) => station.id == _selectedStationId)) {
+        _selectedStationId = stations.first.id;
+      }
+      final nozzles = await StationDatabase.instance.getNozzles(
+        stationId: _selectedStationId,
+      );
+      final balances = await StationDatabase.instance.getFuelStockBalances(
+        stationId: _selectedStationId,
+      );
+      final movements = await StationDatabase.instance.getRecentInventoryMovements(
+        stationId: _selectedStationId,
+      );
+      final transfers = await StationDatabase.instance.getRecentInventoryTransfers();
       if (!mounted) return;
       setState(() {
+        _stations = stations;
         _fuelTypes = {
           ...nozzles.map((nozzle) => nozzle.fuelType),
           ...balances.keys,
@@ -2412,6 +2892,7 @@ class _InventoryTabState extends State<InventoryTab> {
           ..sort();
         _balances = balances;
         _movements = movements;
+        _transfers = transfers;
         _loading = false;
       });
     } catch (error) {
@@ -2421,6 +2902,134 @@ class _InventoryTabState extends State<InventoryTab> {
         _loading = false;
         _loadError = 'تعذر تحميل المخزون. تحقق من قاعدة البيانات وحاول مجدداً.';
       });
+    }
+  }
+
+  Future<void> _showTransferDialog() async {
+    if (_stations.length < 2 || _fuelTypes.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('يلزم وجود محطتين ونوع وقود لإصدار سند التحويل')),
+      );
+      return;
+    }
+    final formKey = GlobalKey<FormState>();
+    final litersController = TextEditingController();
+    final memoController = TextEditingController();
+    final destinationStations =
+        _stations.where((station) => station.id != _selectedStationId).toList();
+    var destinationId = destinationStations.first.id;
+    var fuelType = _fuelTypes.first;
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (context, setDialogState) => AlertDialog(
+            title: const Text('سند تحويل مخزني'),
+            content: Form(
+              key: formKey,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('من المحطة'),
+                      subtitle: Text(
+                        _stations
+                            .firstWhere((station) => station.id == _selectedStationId)
+                            .name,
+                      ),
+                    ),
+                    DropdownButtonFormField<int>(
+                      initialValue: destinationId,
+                      decoration: const InputDecoration(labelText: 'إلى المحطة'),
+                      items: destinationStations
+                          .map(
+                            (station) => DropdownMenuItem(
+                              value: station.id,
+                              child: Text(station.name),
+                            ),
+                          )
+                          .toList(),
+                      onChanged: (value) {
+                        if (value != null) setDialogState(() => destinationId = value);
+                      },
+                    ),
+                    DropdownButtonFormField<String>(
+                      initialValue: fuelType,
+                      decoration: const InputDecoration(labelText: 'نوع الوقود'),
+                      items: _fuelTypes
+                          .map((fuel) => DropdownMenuItem(value: fuel, child: Text(fuel)))
+                          .toList(),
+                      onChanged: (value) {
+                        if (value != null) setDialogState(() => fuelType = value);
+                      },
+                    ),
+                    Text(
+                      'المتاح: ${(_balances[fuelType] ?? 0).toStringAsFixed(2)} لتر',
+                    ),
+                    TextFormField(
+                      controller: litersController,
+                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                      decoration: const InputDecoration(labelText: 'الكمية باللتر'),
+                      validator: (value) {
+                        final liters = double.tryParse(value?.trim() ?? '');
+                        if (liters == null || !liters.isFinite || liters <= 0) {
+                          return 'أدخل كمية موجبة وصحيحة';
+                        }
+                        if (liters > (_balances[fuelType] ?? 0)) {
+                          return 'الكمية أكبر من المخزون المتاح';
+                        }
+                        return null;
+                      },
+                    ),
+                    TextFormField(
+                      controller: memoController,
+                      decoration: const InputDecoration(labelText: 'البيان (اختياري)'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, false),
+                child: const Text('إلغاء'),
+              ),
+              FilledButton.icon(
+                onPressed: () {
+                  if (formKey.currentState!.validate()) {
+                    Navigator.pop(dialogContext, true);
+                  }
+                },
+                icon: const Icon(Icons.send),
+                label: const Text('إصدار السند'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (confirmed != true) return;
+      final transferId = await StationDatabase.instance.createInventoryTransfer(
+        sourceStationId: _selectedStationId,
+        destinationStationId: destinationId,
+        fuelType: fuelType,
+        liters: double.parse(litersController.text.trim()),
+        memo: memoController.text,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('تم إصدار سند التحويل رقم $transferId')),
+      );
+      await _loadInventory();
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('تعذر إصدار سند التحويل: $error')),
+      );
+    } finally {
+      litersController.dispose();
+      memoController.dispose();
     }
   }
 
@@ -2548,11 +3157,13 @@ class _InventoryTabState extends State<InventoryTab> {
       final liters = double.parse(litersController.text.trim());
       if (openingStock) {
         await StationDatabase.instance.recordOpeningStock(
+          stationId: _selectedStationId,
           fuelType: selectedFuel,
           liters: liters,
         );
       } else {
         await StationDatabase.instance.addFuelPurchase(
+          stationId: _selectedStationId,
           supplier: supplierController.text,
           invoiceNumber: invoiceController.text,
           fuelType: selectedFuel,
@@ -2593,6 +3204,10 @@ class _InventoryTabState extends State<InventoryTab> {
         return 'شراء من ${movement.supplier ?? 'مورد'}';
       case 'sale':
         return 'مبيعات وردية';
+      case 'transfer_out':
+        return 'تحويل إلى ${movement.transferTo ?? 'محطة أخرى'}';
+      case 'transfer_in':
+        return 'تحويل من ${movement.transferFrom ?? 'محطة أخرى'}';
       default:
         return movement.movementType;
     }
@@ -2633,6 +3248,28 @@ class _InventoryTabState extends State<InventoryTab> {
                   child: ListView(
                     padding: const EdgeInsets.all(16),
                     children: [
+                      DropdownButtonFormField<int>(
+                        initialValue: _selectedStationId,
+                        decoration: const InputDecoration(
+                          labelText: 'المخزن / المحطة',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                        items: _stations
+                            .map(
+                              (station) => DropdownMenuItem(
+                                value: station.id,
+                                child: Text(station.name),
+                              ),
+                            )
+                            .toList(),
+                        onChanged: (stationId) {
+                          if (stationId == null || stationId == _selectedStationId) return;
+                          setState(() => _selectedStationId = stationId);
+                          _loadInventory();
+                        },
+                      ),
+                      const SizedBox(height: 10),
                       Wrap(
                         spacing: 8,
                         runSpacing: 8,
@@ -2646,6 +3283,11 @@ class _InventoryTabState extends State<InventoryTab> {
                             onPressed: () => _showMovementDialog(openingStock: true),
                             icon: const Icon(Icons.playlist_add),
                             label: const Text('رصيد افتتاحي'),
+                          ),
+                          OutlinedButton.icon(
+                            onPressed: _showTransferDialog,
+                            icon: const Icon(Icons.swap_horiz),
+                            label: const Text('سند تحويل مخزني'),
                           ),
                         ],
                       ),
@@ -2722,6 +3364,36 @@ class _InventoryTabState extends State<InventoryTab> {
                           ),
                         );
                       }),
+                      const SizedBox(height: 16),
+                      Text('سندات التحويل', style: Theme.of(context).textTheme.titleLarge),
+                      if (_transfers.isEmpty)
+                        const Card(
+                          child: Padding(
+                            padding: EdgeInsets.all(16),
+                            child: Text('لا توجد سندات تحويل مسجلة.'),
+                          ),
+                        ),
+                      ..._transfers
+                          .where(
+                            (transfer) =>
+                                transfer.sourceStationId == _selectedStationId ||
+                                transfer.destinationStationId == _selectedStationId,
+                          )
+                          .map(
+                            (transfer) => Card(
+                              child: ListTile(
+                                leading: const Icon(Icons.swap_horiz),
+                                title: Text(
+                                  'سند #${transfer.id} - ${transfer.fuelType}: ${transfer.liters.toStringAsFixed(2)} لتر',
+                                ),
+                                subtitle: Text(
+                                  '${transfer.sourceStation} → ${transfer.destinationStation}'
+                                  '${transfer.memo.isEmpty ? '' : '\n${transfer.memo}'}\n${transfer.createdAt}',
+                                ),
+                                isThreeLine: transfer.memo.isNotEmpty,
+                              ),
+                            ),
+                          ),
                     ],
                   ),
                 ),
@@ -2737,6 +3409,8 @@ class AccountsTab extends StatefulWidget {
 }
 
 class _AccountsTabState extends State<AccountsTab> {
+  List<StationRecord> _stations = [];
+  int _selectedStationId = 1;
   List<LedgerAccount> _accounts = [];
   List<ExpenseEntry> _expenses = [];
   List<CashTransaction> _cashTransactions = [];
@@ -2757,15 +3431,27 @@ class _AccountsTabState extends State<AccountsTab> {
       _loadError = null;
     });
     try {
+      final stations = await StationDatabase.instance.getStations();
+      if (stations.isNotEmpty &&
+          !stations.any((station) => station.id == _selectedStationId)) {
+        _selectedStationId = stations.first.id;
+      }
       final accounts = await StationDatabase.instance.getLedgerAccounts(
         type: _filter == 'all' ? null : _filter,
       );
-      final summary = await StationDatabase.instance.getAccountingSummary();
-      final expenses = await StationDatabase.instance.getRecentExpenses();
+      final summary = await StationDatabase.instance.getAccountingSummary(
+        stationId: _selectedStationId,
+      );
+      final expenses = await StationDatabase.instance.getRecentExpenses(
+        stationId: _selectedStationId,
+      );
       final cashTransactions =
-          await StationDatabase.instance.getRecentCashTransactions();
+          await StationDatabase.instance.getRecentCashTransactions(
+        stationId: _selectedStationId,
+      );
       if (!mounted) return;
       setState(() {
+        _stations = stations;
         _accounts = accounts;
         _summary = summary;
         _expenses = expenses;
@@ -2940,6 +3626,7 @@ class _AccountsTabState extends State<AccountsTab> {
       if (confirmed != true) return;
       await StationDatabase.instance.addLedgerTransaction(
         accountId: account.id,
+        stationId: _selectedStationId,
         entryType: entryType,
         amount: double.parse(amountController.text.trim()),
         memo: memoController.text,
@@ -3014,6 +3701,7 @@ class _AccountsTabState extends State<AccountsTab> {
       );
       if (confirmed != true) return;
       await StationDatabase.instance.addExpense(
+        stationId: _selectedStationId,
         category: categoryController.text,
         amount: double.parse(amountController.text.trim()),
         memo: memoController.text,
@@ -3072,7 +3760,8 @@ class _AccountsTabState extends State<AccountsTab> {
       );
       if (confirmed != true) return;
       await StationDatabase.instance.recordOpeningCash(
-        double.parse(amountController.text.trim()),
+        stationId: _selectedStationId,
+        amount: double.parse(amountController.text.trim()),
       );
       await _loadAccounts();
     } catch (error) {
@@ -3289,6 +3978,28 @@ class _AccountsTabState extends State<AccountsTab> {
                   child: ListView(
                     padding: const EdgeInsets.fromLTRB(12, 12, 12, 88),
                     children: [
+                      DropdownButtonFormField<int>(
+                        initialValue: _selectedStationId,
+                        decoration: const InputDecoration(
+                          labelText: 'المحطة / الصندوق',
+                          border: OutlineInputBorder(),
+                          isDense: true,
+                        ),
+                        items: _stations
+                            .map(
+                              (station) => DropdownMenuItem(
+                                value: station.id,
+                                child: Text(station.name),
+                              ),
+                            )
+                            .toList(),
+                        onChanged: (stationId) {
+                          if (stationId == null || stationId == _selectedStationId) return;
+                          setState(() => _selectedStationId = stationId);
+                          _loadAccounts();
+                        },
+                      ),
+                      const SizedBox(height: 12),
                       Text('ملخص إجمالي', style: Theme.of(context).textTheme.titleLarge),
                       if (summary != null)
                         Wrap(
@@ -3387,6 +4098,8 @@ class NozzlesManagerTab extends StatefulWidget {
 }
 
 class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
+  List<StationRecord> _stations = [];
+  int _selectedStationId = 1;
   List<NozzleRecord> _nozzles = [];
   bool _loading = true;
   String? _loadError;
@@ -3403,9 +4116,18 @@ class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
       _loadError = null;
     });
     try {
-      final list = await StationDatabase.instance.getNozzles(onlyActive: false);
+      final stations = await StationDatabase.instance.getStations();
+      if (stations.isNotEmpty &&
+          !stations.any((station) => station.id == _selectedStationId)) {
+        _selectedStationId = stations.first.id;
+      }
+      final list = await StationDatabase.instance.getNozzles(
+        onlyActive: false,
+        stationId: _selectedStationId,
+      );
       if (!mounted) return;
       setState(() {
+        _stations = stations;
         _nozzles = list;
         _loading = false;
       });
@@ -3428,6 +4150,7 @@ class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
       text: existing?.previousReading != null ? existing!.previousReading.toString() : '',
     );
     String fuelType = existing?.fuelType ?? 'بنزين';
+    var stationId = existing?.stationId ?? _selectedStationId;
     bool isActive = existing?.isActive ?? true;
 
     final saved = await showDialog<bool>(
@@ -3438,6 +4161,21 @@ class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              DropdownButtonFormField<int>(
+                initialValue: stationId,
+                decoration: const InputDecoration(labelText: 'المحطة'),
+                items: _stations
+                    .map(
+                      (station) => DropdownMenuItem(
+                        value: station.id,
+                        child: Text(station.name),
+                      ),
+                    )
+                    .toList(),
+                onChanged: (value) {
+                  if (value != null) setDialogState(() => stationId = value);
+                },
+              ),
               TextField(
                 controller: titleCtrl,
                 decoration: const InputDecoration(labelText: 'اسم المضخة / المسدس'),
@@ -3522,6 +4260,7 @@ class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
 
     if (existing == null) {
       await StationDatabase.instance.addNozzle(
+        stationId: stationId,
         title: titleCtrl.text,
         fuelType: fuelType,
         pricePerLiter: price,
@@ -3530,6 +4269,7 @@ class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
     } else {
       await StationDatabase.instance.updateNozzle(
         id: existing.id,
+        stationId: stationId,
         title: titleCtrl.text,
         fuelType: fuelType,
         pricePerLiter: price,
@@ -3545,7 +4285,33 @@ class _NozzlesManagerTabState extends State<NozzlesManagerTab> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('إدارة المسدسات والأسعار')),
+      appBar: AppBar(
+        title: const Text('إدارة المسدسات والأسعار'),
+        actions: [
+          if (_stations.isNotEmpty)
+            SizedBox(
+              width: 170,
+              child: DropdownButton<int>(
+                isExpanded: true,
+                value: _selectedStationId,
+                underline: const SizedBox.shrink(),
+                items: _stations
+                    .map(
+                      (station) => DropdownMenuItem(
+                        value: station.id,
+                        child: Text(station.name, overflow: TextOverflow.ellipsis),
+                      ),
+                    )
+                    .toList(),
+                onChanged: (stationId) {
+                  if (stationId == null || stationId == _selectedStationId) return;
+                  setState(() => _selectedStationId = stationId);
+                  _load();
+                },
+              ),
+            ),
+        ],
+      ),
       floatingActionButton: FloatingActionButton(
         onPressed: () => _showNozzleDialog(),
         child: const Icon(Icons.add),
