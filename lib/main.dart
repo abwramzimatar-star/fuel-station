@@ -52,19 +52,82 @@ Future<void> side(Transaction t, String key, double value) async {
   }
 }
 
+Future<void> upgrade4(Database d) async {
+  for (final c in [
+    'shifts ADD COLUMN nozzle_id INTEGER',
+    'shifts ADD COLUMN actual REAL',
+    'shifts ADD COLUMN debts TEXT',
+    'shifts ADD COLUMN move_id INTEGER',
+    'cash_movements ADD COLUMN party_id INTEGER',
+    'journal ADD COLUMN grp INTEGER',
+    'accounts ADD COLUMN kind TEXT'
+  ]) {
+    await d.execute('ALTER TABLE $c');
+  }
+  for (var i = 1; i <= 4; i++) {
+    final has = await d.query('nozzles', where: 'station_id = ?', whereArgs: ['s$i']);
+    if (has.isNotEmpty) continue;
+    for (final n in ['بترول أ', 'بترول ب', 'ديزل أ', 'ديزل ب']) {
+      await d.insert('nozzles', {
+        'station_id': 's$i',
+        'name': n,
+        'fuel': n.startsWith('ديزل') ? 'ديزل' : 'بنزين',
+        'price': 0,
+        'last_reading': 0
+      });
+    }
+  }
+}
+
+Color fuelColor(Object? f) => f == 'ديزل'
+    ? const Color(0xFFE65100)
+    : f == 'بنزين'
+        ? const Color(0xFF2E7D32)
+        : const Color(0xFF1565C0);
+
+double val(String s) {
+  try {
+    return number(s);
+  } catch (_) {
+    return 0;
+  }
+}
+
+class Line {
+  String? acc;
+  String text;
+  bool dr;
+  Line({this.dr = true, this.text = ''});
+}
+
+List<(String, double)> debtsOf(Object? s) => [
+      for (final x in '${s ?? ''}'.split(';'))
+        if (x.contains('=')) (x.split('=')[0], double.parse(x.split('=')[1]))
+    ];
+
+Future<void> postLines(List<(String, double)> lines, String note) async {
+  await db.transaction((t) async {
+    final grp = DateTime.now().microsecondsSinceEpoch;
+    for (final (k, v) in [
+      ...lines.where((e) => e.$2 > 0),
+      ...lines.where((e) => e.$2 < 0)
+    ]) {
+      await side(t, k, v);
+      await t.insert('journal', {
+        'dr': v > 0 ? k : '',
+        'cr': v < 0 ? k : '',
+        'amount': v.abs(),
+        'note': note,
+        'created_at': now(),
+        'grp': grp
+      });
+    }
+  });
+}
+
 Future<void> post(String dr, String cr, double amount, String note) async {
   if (dr == cr) throw StateError('اختر حسابين مختلفين');
-  await db.transaction((t) async {
-    await side(t, dr, amount);
-    await side(t, cr, -amount);
-    await t.insert('journal', {
-      'dr': dr,
-      'cr': cr,
-      'amount': amount,
-      'note': note,
-      'created_at': now()
-    });
-  });
+  await postLines([(dr, amount), (cr, -amount)], note);
 }
 
 // موجب = مدين، سالب = دائن
@@ -86,6 +149,10 @@ Future<Map<String, num>> trialBalance() async {
   }
   for (final r in await db.query('shifts')) {
     add('المبيعات', -(r['total'] as num));
+    if (r['actual'] != null) {
+      add('فروقات الصندوق',
+          (r['total'] as num) - (r['credit'] as num) - (r['actual'] as num));
+    }
   }
   for (final m in await db.query('cash_movements')) {
     final a = m['amount'] as num;
@@ -98,7 +165,7 @@ Future<Map<String, num>> trialBalance() async {
   for (final j in await db.query('journal')) {
     for (final e in {'dr': 1, 'cr': -1}.entries) {
       final k = '${j[e.key]}';
-      if (!k.startsWith('box:') && !k.startsWith('party:')) {
+      if (k.isNotEmpty && !k.startsWith('box:') && !k.startsWith('party:')) {
         add(k, (j['amount'] as num) * e.value);
       }
     }
@@ -221,9 +288,13 @@ Future<void> upgrade(Database d, int from, int to) async {
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   db = await openDatabase(p.join(await getDatabasesPath(), 'fuel_v2.db'),
-      version: 3, onUpgrade: upgrade, onCreate: (d, v) async {
+      version: 4, onUpgrade: (d, f, t) async {
+    await upgrade(d, f, t);
+    await upgrade4(d);
+  }, onCreate: (d, v) async {
     await createDb(d, v);
     await upgrade(d, 1, v);
+    await upgrade4(d);
   });
   for (final r in await db.query('settings')) {
     cfg['${r['k']}'] = '${r['v']}';
@@ -427,8 +498,8 @@ class _HomeState extends State<Home> {
   }
 
   // الوردية والعدادات
-  void addNozzle() => form('فوهة جديدة', [
-        Field('name', 'اسم الفوهة'),
+  void addNozzle() => form('مسدس جديد', [
+        Field('name', 'اسم المسدس'),
         Field('fuel', 'الوقود', options: {for (final f in fuels) f: f}),
         Field('price', 'سعر اللتر', numeric: true),
         Field('last', 'قراءة العداد الحالية', numeric: true),
@@ -442,60 +513,234 @@ class _HomeState extends State<Home> {
         });
       });
 
+  Future<void> sheet(String title, List<Widget> Function(StateSetter) body,
+      Future<void> Function() save) async {
+    var busy = false;
+    await showDialog(
+        context: context,
+        builder: (c) => StatefulBuilder(
+            builder: (c, redraw) => AlertDialog(
+                  title: Text(title),
+                  content: SizedBox(
+                      width: double.maxFinite,
+                      child: SingleChildScrollView(
+                          child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: body(redraw)))),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(c),
+                        child: const Text('إلغاء')),
+                    FilledButton(
+                        onPressed: () async {
+                          if (busy) return;
+                          busy = true;
+                          warning = null;
+                          try {
+                            await save();
+                            if (c.mounted) Navigator.pop(c);
+                            if (mounted) {
+                              setState(() {});
+                              if (warning != null) {
+                                message(StateError(warning!));
+                              }
+                            }
+                          } catch (e) {
+                            busy = false;
+                            if (mounted) message(e);
+                          }
+                        },
+                        child: const Text('حفظ')),
+                  ],
+                )));
+  }
+
+  Widget input(String label, void Function(String) changed,
+          {bool digits = true}) =>
+      TextFormField(
+          keyboardType: digits
+              ? const TextInputType.numberWithOptions(decimal: true)
+              : TextInputType.text,
+          decoration: InputDecoration(labelText: label),
+          onChanged: changed);
+
+  List<Widget> lineRows(List<Line> lines, Map<String, String> acc,
+          StateSetter redraw, bool sides) =>
+      [
+        for (final l in lines)
+          Column(key: ObjectKey(l), children: [
+            DropdownButtonFormField<String>(
+                initialValue: l.acc,
+                isExpanded: true,
+                decoration: InputDecoration(
+                    labelText: sides ? 'الحساب' : 'العميل'),
+                items: [
+                  for (final a in acc.entries)
+                    DropdownMenuItem(value: a.key, child: Text(a.value))
+                ],
+                onChanged: (v) => l.acc = v),
+            Row(children: [
+              if (sides)
+                ActionChip(
+                    label: Text(l.dr ? 'مدين' : 'دائن'),
+                    onPressed: () => redraw(() => l.dr = !l.dr)),
+              const SizedBox(width: 8),
+              Expanded(
+                  child: TextFormField(
+                      initialValue: l.text,
+                      keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true),
+                      decoration: const InputDecoration(labelText: 'المبلغ'),
+                      onChanged: (v) => redraw(() => l.text = v))),
+              IconButton(
+                  onPressed: () => redraw(() => lines.remove(l)),
+                  icon: const Icon(Icons.close)),
+            ]),
+          ])
+      ];
+
   Future<void> closeShift(Map<String, Object?> n) async {
-    final customers =
-        await options('parties', where: "kind = 'عميل'", none: true);
+    final prev = (n['last_reading'] as num).toDouble();
+    final price = (n['price'] as num).toDouble();
+    if (price <= 0) {
+      message(StateError('حدد سعر اللتر أولاً بالضغط المطول على المسدس'));
+      return;
+    }
+    final customers = {
+      for (final r in await db.query('parties', where: "kind = 'عميل'"))
+        'party:${r['id']}': '${r['name']}'
+    };
     final sid = station;
-    await form('${n['name']} - السابقة ${fmt(n['last_reading'])}', [
-      Field('worker', 'اسم العامل'),
-      Field('curr', 'القراءة الحالية', numeric: true),
-      Field('credit', 'مبلغ البيع الآجل', numeric: true),
-      Field('customer', 'عميل الآجل', options: customers),
-    ], (v) async {
+    var curr = '', worker = '', cash = '';
+    final debts = <Line>[];
+    double total() => val(curr) > prev ? (val(curr) - prev) * price : 0;
+    double credit() => debts.fold(0.0, (a, l) => a + val(l.text));
+    await sheet('${n['name']} - السابقة ${fmt(prev)}', (redraw) {
+      final due = total() - credit();
+      final diff = val(cash) - due;
+      return [
+        input('اسم العامل', (v) => worker = v, digits: false),
+        input('القراءة الحالية', (v) => redraw(() => curr = v)),
+        const SizedBox(height: 12),
+        const Text('البيع الآجل (ديون العملاء)'),
+        ...lineRows(debts, customers, redraw, false),
+        TextButton.icon(
+            onPressed: () => redraw(() => debts.add(Line())),
+            icon: const Icon(Icons.person_add),
+            label: const Text('إضافة دين')),
+        input('النقد المسلَّم للصندوق', (v) => redraw(() => cash = v)),
+        const SizedBox(height: 12),
+        Text('المبيعات ${fmt(total())}  |  الآجل ${fmt(credit())}'),
+        Text('النقد المطلوب ${fmt(due)}'),
+        if (cash.isNotEmpty)
+          Text(
+              diff.abs() < 0.01
+                  ? 'الصندوق مطابق'
+                  : diff < 0
+                      ? 'عجز ${fmt(-diff)}'
+                      : 'فائض ${fmt(diff)}',
+              style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                  color: diff < -0.01 ? Colors.red : Colors.green)),
+      ];
+    }, () async {
+      if (worker.trim().isEmpty || cash.trim().isEmpty) {
+        throw StateError('أدخل اسم العامل والنقد المسلَّم');
+      }
+      final reading = number(curr);
+      if (reading <= prev) throw StateError('القراءة يجب أن تتجاوز السابقة');
+      final actual = number(cash);
+      if (debts.any((l) => l.acc == null || val(l.text) <= 0)) {
+        throw StateError('أكمل اسم العميل ومبلغ كل دين');
+      }
+      if (credit() > total() + 0.001) {
+        throw StateError('الآجل أكبر من قيمة المبيعات');
+      }
+      final diff = actual - (total() - credit());
       await db.transaction((t) async {
-        final fresh =
-            (await t.query('nozzles', where: 'id = ?', whereArgs: [n['id']]))
-                .first;
-        final prev = (fresh['last_reading'] as num).toDouble();
-        final price = (fresh['price'] as num).toDouble();
-        final curr = positive(v, 'curr');
-        if (curr <= prev) throw StateError('القراءة يجب أن تتجاوز السابقة');
-        final total = (curr - prev) * price;
-        final credit = number(v['credit']);
-        if (credit > total) throw StateError('الآجل أكبر من قيمة المبيعات');
-        if (credit > 0) {
-          if (v['customer']!.isEmpty) throw StateError('حدد عميل الآجل');
-          await t.rawUpdate(
-              'UPDATE parties SET balance = balance + ? WHERE id = ?',
-              [credit, v['customer']]);
+        final changed = await t.update('nozzles', {'last_reading': reading},
+            where: 'id = ? AND last_reading = ?', whereArgs: [n['id'], prev]);
+        if (changed == 0) throw StateError('تغيرت القراءة، أعد فتح المسدس');
+        for (final l in debts) {
+          await side(t, l.acc!, val(l.text));
         }
-        await t.update('nozzles', {'last_reading': curr},
-            where: 'id = ?', whereArgs: [n['id']]);
-        await addStock(t, sid, '${fresh['fuel']}', prev - curr);
-        await moveCash(t, null, sid, total - credit, 'مبيعات وردية',
-            need(v, 'worker'), sid);
+        await addStock(t, sid, '${n['fuel']}', prev - reading);
+        await moveCash(
+            t, null, sid, actual, 'مبيعات وردية', worker.trim(), sid);
+        final move = actual > 0
+            ? (await t.rawQuery('SELECT MAX(id) x FROM cash_movements'))
+                .first['x']
+            : null;
         await t.insert('shifts', {
           'station_id': sid,
-          'nozzle': fresh['name'],
-          'fuel': fresh['fuel'],
-          'worker': need(v, 'worker'),
+          'nozzle': n['name'],
+          'nozzle_id': n['id'],
+          'fuel': n['fuel'],
+          'worker': worker.trim(),
           'prev': prev,
-          'curr': curr,
+          'curr': reading,
           'price': price,
-          'total': total,
-          'credit': credit,
+          'total': total(),
+          'credit': credit(),
+          'actual': actual,
+          'debts': debts.map((l) => '${l.acc}=${val(l.text)}').join(';'),
+          'move_id': move,
           'created_at': now(),
         });
       });
+      if (diff.abs() >= 0.01) {
+        warning = diff < 0
+            ? 'يوجد عجز في الصندوق ${fmt(-diff)}'
+            : 'يوجد فائض في الصندوق ${fmt(diff)}';
+      }
     });
   }
 
-  void editPrice(Map<String, Object?> n) => form('سعر ${n['name']}', [
-        Field('price', 'سعر اللتر',
-            numeric: true, initial: '${n['price']}'),
+  void cancelShift(Map<String, Object?> r) =>
+      form('إلغاء الوردية لإعادة إدخالها؟', [], (_) async {
+        if (r['nozzle_id'] == null) {
+          throw StateError('لا يمكن إلغاء وردية من النسخة القديمة');
+        }
+        await db.transaction((t) async {
+          final changed = await t.update('nozzles', {'last_reading': r['prev']},
+              where: 'id = ? AND last_reading = ?',
+              whereArgs: [r['nozzle_id'], r['curr']]);
+          if (changed == 0) {
+            throw StateError(
+                'ألغِ الوردية الأحدث لهذا المسدس أولاً، أو راجع قراءته');
+          }
+          final sid = '${r['station_id']}';
+          await side(t, 'box:$sid', -(r['actual'] as num).toDouble());
+          for (final (k, v) in debtsOf(r['debts'])) {
+            await side(t, k, -v);
+          }
+          await addStock(
+              t, sid, '${r['fuel']}', (r['curr'] as num) - (r['prev'] as num) + 0.0);
+          await t.delete('cash_movements',
+              where: 'id = ?', whereArgs: [r['move_id'] ?? -1]);
+          await t.delete('shifts', where: 'id = ?', whereArgs: [r['id']]);
+        });
+      });
+
+  void editNozzle(Map<String, Object?> n) => form('تعديل المسدس', [
+        Field('name', 'الاسم', initial: '${n['name']}'),
+        Field('fuel', 'الوقود',
+            options: {for (final f in fuels) f: f}, initial: '${n['fuel']}'),
+        Field('price', 'سعر اللتر', numeric: true, initial: '${n['price']}'),
+        Field('last', 'قراءة العداد',
+            numeric: true, initial: '${n['last_reading']}'),
       ], (v) async {
-        await db.update('nozzles', {'price': positive(v, 'price')},
-            where: 'id = ?', whereArgs: [n['id']]);
+        await db.update(
+            'nozzles',
+            {
+              'name': need(v, 'name'),
+              'fuel': v['fuel'],
+              'price': positive(v, 'price'),
+              'last_reading': number(need(v, 'last'))
+            },
+            where: 'id = ?',
+            whereArgs: [n['id']]);
       });
 
   // الفواتير
@@ -620,6 +865,9 @@ class _HomeState extends State<Home> {
               customer ? 'سند قبض' : 'سند صرف',
               '${party['name']} $note',
               sid);
+          await t.rawUpdate(
+              'UPDATE cash_movements SET party_id = ? WHERE id = (SELECT MAX(id) FROM cash_movements)',
+              [v['party']]);
           await t.rawUpdate(
               'UPDATE parties SET balance = balance - ? WHERE id = ?',
               [amount, v['party']]);
@@ -776,7 +1024,7 @@ class _HomeState extends State<Home> {
     final expenses = await one(
             "SELECT SUM(amount) x FROM cash_movements WHERE type = 'مصروف'") +
         await one(
-            'SELECT SUM(CASE WHEN dr IN $exp THEN amount ELSE 0 END) - SUM(CASE WHEN cr IN $exp THEN amount ELSE 0 END) x FROM journal');
+            "SELECT SUM(CASE WHEN (dr IN $exp OR dr IN (SELECT name FROM accounts WHERE kind = 'مصروف')) THEN amount ELSE 0 END) - SUM(CASE WHEN (cr IN $exp OR cr IN (SELECT name FROM accounts WHERE kind = 'مصروف')) THEN amount ELSE 0 END) x FROM journal");
     final due = -((await trialBalance())['مصاريف مستحقة'] ?? 0);
     return {
       'sales': sales,
@@ -929,12 +1177,163 @@ class _HomeState extends State<Home> {
 
   Future<void> voucher() async {
     final all = await accounts();
-    await form('سند قيد مزدوج', [
-      Field('dr', 'المدين', options: all),
-      Field('cr', 'الدائن', options: all),
-      Field('amount', 'المبلغ', numeric: true),
-      Field('note', 'البيان'),
-    ], (v) => post(v['dr']!, v['cr']!, positive(v, 'amount'), need(v, 'note')));
+    final lines = [Line()];
+    var note = '';
+    double sum(bool dr) =>
+        lines.where((l) => l.dr == dr).fold(0.0, (a, l) => a + val(l.text));
+    await sheet('قيد متعدد الأطراف', (redraw) {
+      final diff = sum(true) - sum(false);
+      return [
+        input('البيان', (v) => note = v, digits: false),
+        ...lineRows(lines, all, redraw, true),
+        Wrap(children: [
+          TextButton(
+              onPressed: () => redraw(() => lines.add(Line())),
+              child: const Text('سطر جديد')),
+          if (diff.abs() >= 0.01)
+            TextButton(
+                onPressed: () => redraw(() => lines
+                    .add(Line(dr: diff < 0, text: diff.abs().toString()))),
+                child: const Text('الطرف المقابل بالفرق')),
+        ]),
+        Text(
+            'مدين ${fmt(sum(true))}  |  دائن ${fmt(sum(false))}  |  الفرق ${fmt(diff.abs())}'),
+      ];
+    }, () async {
+      if (note.trim().isEmpty) throw StateError('اكتب البيان');
+      if (lines.any((l) => l.acc == null || val(l.text) <= 0)) {
+        throw StateError('أكمل الحساب والمبلغ في كل سطر');
+      }
+      if (sum(true) <= 0 || (sum(true) - sum(false)).abs() >= 0.01) {
+        throw StateError('القيد غير متوازن');
+      }
+      await postLines([
+        for (final l in lines) (l.acc!, l.dr ? val(l.text) : -val(l.text))
+      ], note.trim());
+    });
+  }
+
+  Future<(List<String>, List<List<String>>)> statement(String key) async {
+    final items = <(String, String, num)>[];
+    void add(Object? date, String text, num v) {
+      if (v.abs() > 0.001) items.add(('${date ?? ''}', text, v));
+    }
+
+    final id = key.substring(key.indexOf(':') + 1);
+    final isBox = key.startsWith('box:'), isParty = key.startsWith('party:');
+    Map<String, Object?>? owner;
+    if (isBox || isParty) {
+      owner = (await db.query(isBox ? 'cashboxes' : 'parties',
+              where: 'id = ?', whereArgs: [id]))
+          .first;
+    }
+    final customer = owner?['kind'] == 'عميل';
+    for (final m in await db.query('cash_movements')) {
+      final a = m['amount'] as num;
+      final text = '${m['type']} ${m['note'] ?? ''}';
+      final at = m['created_at'];
+      if (isBox) {
+        if (m['to_cashbox_id'] == id) add(at, text, a);
+        if (m['from_cashbox_id'] == id) add(at, text, -a);
+      } else if (isParty) {
+        if ('${m['party_id']}' == id) {
+          add(at, text, m['type'] == 'سند قبض' ? -a : a);
+        }
+      } else {
+        if (key == 'المصروفات' && m['type'] == 'مصروف') add(at, text, a);
+        if (key == 'رأس المال' && m['type'] == 'رأس مال') add(at, text, -a);
+        if (key == 'فروقات الصندوق' && m['type'] == 'تسوية جرد صندوق') {
+          add(at, text, m['from_cashbox_id'] != null ? a : -a);
+        }
+      }
+    }
+    for (final r in await db.query('invoices')) {
+      final type = '${r['type']}';
+      final text = 'فاتورة $type ${r['fuel']} رقم ${r['id']}';
+      final plus = type == 'بيع' || type == 'مرتجع شراء';
+      final rest = (r['total'] as num) - (r['paid'] as num);
+      if (isParty &&
+          r['party'] == owner!['name'] &&
+          type.endsWith('بيع') == customer) {
+        add(r['created_at'], text, plus ? rest : -rest);
+      }
+      if (key == (type.endsWith('شراء') ? 'المشتريات' : 'المبيعات')) {
+        final total = r['total'] as num;
+        add(r['created_at'], text,
+            type == 'شراء' || type == 'مرتجع بيع' ? total : -total);
+      }
+    }
+    for (final r in await db.query('shifts')) {
+      final text = 'وردية ${r['nozzle']} - ${r['worker']}';
+      final at = r['created_at'];
+      if (key == 'المبيعات') add(at, text, -(r['total'] as num));
+      if (key == 'فروقات الصندوق' && r['actual'] != null) {
+        add(at, text,
+            (r['total'] as num) - (r['credit'] as num) - (r['actual'] as num));
+      }
+      for (final (k, v) in debtsOf(r['debts'])) {
+        if (k == key) add(at, 'دين $text', v);
+      }
+    }
+    for (final j in await db.query('journal')) {
+      final a = j['amount'] as num;
+      if (j['dr'] == key) add(j['created_at'], '${j['note']}', a);
+      if (j['cr'] == key) add(j['created_at'], '${j['note']}', -a);
+    }
+    items.sort((a, b) => a.$1.compareTo(b.$1));
+    if (owner != null) {
+      final real = (owner['balance'] as num) * (isParty && !customer ? -1 : 1);
+      final other = real - items.fold<num>(0, (a, e) => a + e.$3);
+      if (other.abs() > 0.01) items.insert(0, ('', 'رصيد سابق', other));
+    }
+    num balance = 0;
+    return (
+      ['التاريخ', 'البيان', 'مدين', 'دائن', 'الرصيد'],
+      [
+        for (final (date, text, v) in items)
+          [
+            date.length > 10 ? date.substring(0, 10) : date,
+            text,
+            fmt(v > 0 ? v : 0),
+            fmt(v < 0 ? -v : 0),
+            '${fmt((balance += v).abs())} ${balance < 0 ? 'دائن' : 'مدين'}'
+          ]
+      ]
+    );
+  }
+
+  Future<void> statementForm([String? key]) async {
+    final all = await accounts();
+    await form('كشف حساب', [
+      Field('acc', 'الحساب', options: all, initial: key ?? ''),
+      Field('format', 'العرض',
+          options: {'view': 'على الشاشة', 'pdf': 'PDF', 'xlsx': 'Excel'}),
+    ], (v) async {
+      final title = 'كشف حساب ${all[v['acc']]}';
+      final (headers, rows) = await statement(v['acc']!);
+      if (v['format'] != 'view') {
+        await shareReport(title, headers, rows, v['format']!);
+        return;
+      }
+      Future.delayed(Duration.zero, () {
+        if (!mounted) return;
+        showDialog(
+            context: context,
+            builder: (c) => AlertDialog(
+                  title: Text(title),
+                  content: SizedBox(
+                      width: double.maxFinite,
+                      child: ListView(shrinkWrap: true, children: [
+                        if (rows.isEmpty) const Text('لا توجد حركة'),
+                        for (final r in rows)
+                          ListTile(
+                              title: Text(r[1]),
+                              subtitle: Text(
+                                  '${r[0]}\nمدين ${r[2]} | دائن ${r[3]}\nالرصيد ${r[4]}')),
+                      ])),
+                ));
+      });
+    });
   }
 
   Future<void> accrued(bool paying) async {
@@ -960,15 +1359,31 @@ class _HomeState extends State<Home> {
     });
   }
 
-  void addAccount() => form('حساب جديد', [Field('name', 'اسم الحساب')],
-          (v) async {
-        await db.insert('accounts', {'name': need(v, 'name')});
+  void addAccount() => form('حساب جديد', [
+        Field('name', 'اسم الحساب'),
+        Field('kind', 'النوع',
+            options: {'مصروف': 'مصروف', 'أخرى': 'أخرى'}),
+      ], (v) async {
+        await db.insert(
+            'accounts', {'name': need(v, 'name'), 'kind': v['kind']});
       });
 
-  void reverse(Map<String, Object?> j) => form('عكس القيد', [
+  void reverse(List<Map<String, Object?>> group) => form('عكس القيد', [
         Field('note', 'سبب العكس'),
-      ], (v) => post('${j['cr']}', '${j['dr']}', (j['amount'] as num).toDouble(),
-          'عكس قيد ${j['id']}: ${need(v, 'note')}'));
+      ], (v) => postLines([
+            for (final j in group)
+              (
+                '${j['dr']}' != '' && '${j['cr']}' != ''
+                    ? '${j['dr']}'
+                    : '${j['dr']}${j['cr']}',
+                '${j['dr']}' != ''
+                    ? -(j['amount'] as num).toDouble()
+                    : (j['amount'] as num).toDouble()
+              ),
+            for (final j in group)
+              if ('${j['dr']}' != '' && '${j['cr']}' != '')
+                ('${j['cr']}', (j['amount'] as num).toDouble())
+          ], 'عكس: ${need(v, 'note')}'));
 
   Future<void> copyTrial() async {
     final t = await trialBalance();
@@ -1013,17 +1428,27 @@ class _HomeState extends State<Home> {
       final nozzles = await mine('nozzles');
       final shifts = await mine('shifts');
       return [
-        Wrap(children: [button('إضافة فوهة', addNozzle)]),
-        head('اضغط الفوهة لإغلاق الوردية، واضغط مطولاً لتعديل السعر'),
-        for (final n in nozzles)
-          row('${n['name']} - ${n['fuel']}', 'سعر اللتر ${fmt(n['price'])}',
-              fmt(n['last_reading']), () => closeShift(n), () => editPrice(n)),
-        head('سجل الورديات'),
+        Wrap(children: [button('إضافة مسدس', addNozzle)]),
+        head('اضغط المسدس لإغلاق الوردية، ومطولاً لتعديله'),
+        Wrap(children: [
+          for (final n in nozzles)
+            tile(
+                '${n['name']}\n${n['fuel']} - السعر ${fmt(n['price'])}',
+                n['last_reading'],
+                Icons.local_gas_station,
+                fuelColor(n['fuel']),
+                () => closeShift(n),
+                () => editNozzle(n)),
+        ]),
+        head('سجل الورديات (اضغط مطولاً للإلغاء)'),
         for (final s in shifts)
           row(
               '${s['worker']} - ${s['nozzle']}',
-              '${day(s['created_at'])}\nمن ${fmt(s['prev'])} إلى ${fmt(s['curr'])}، آجل ${fmt(s['credit'])}',
-              fmt(s['total'])),
+              '${day(s['created_at'])}\nمن ${fmt(s['prev'])} إلى ${fmt(s['curr'])}، آجل ${fmt(s['credit'])}'
+                  '${s['actual'] == null ? '' : '\nالنقد ${fmt(s['actual'])}، الفرق ${fmt((s['actual'] as num) - (s['total'] as num) + (s['credit'] as num))}'}',
+              fmt(s['total']),
+              null,
+              () => cancelShift(s)),
       ];
     }
     if (tab == 2) {
@@ -1071,12 +1496,12 @@ class _HomeState extends State<Home> {
           button('جرد الصندوق', () => cashAction('جرد الصندوق')),
           button('صندوق أو بنك جديد', addBox),
         ]),
-        head('اضغط مطولاً على الصندوق لتعديل اسمه'),
+        head('اضغط الصندوق لكشف حسابه، ومطولاً لتعديل اسمه'),
         Wrap(children: [
           for (final b in boxes)
             tile('${b['name']}', b['balance'], Icons.account_balance_wallet,
                 b['station_id'] == null ? const Color(0xFF4527A0) : brand,
-                null, () => rename(b)),
+                () => statementForm('box:${b['id']}'), () => rename(b)),
         ]),
         head('حركة جميع الصناديق'),
         for (final m in moves)
@@ -1101,7 +1526,8 @@ class _HomeState extends State<Home> {
     }
     return [
       Wrap(children: [
-        button('سند قيد مزدوج', voucher),
+        button('قيد متعدد الأطراف', voucher),
+        button('كشف حساب', statementForm),
         button('مصروف مستحق', () => accrued(false)),
         button('سداد مستحق', () => accrued(true)),
         button('حساب جديد', addAccount),
@@ -1116,13 +1542,27 @@ class _HomeState extends State<Home> {
       row('إجمالي المدين ${fmt(debit)}', 'إجمالي الدائن ${fmt(credit)}',
           (debit - credit).abs() < 0.01 ? 'متوازن' : 'غير متوازن'),
       head('قيود اليومية (اضغط مطولاً لعكس القيد)'),
-      for (final j in journal)
+      for (final g in () {
+        final m = <String, List<Map<String, Object?>>>{};
+        for (final j in journal) {
+          (m['${j['grp'] ?? 'i${j['id']}'}'] ??= []).add(j);
+        }
+        return m.values;
+      }())
         row(
-            '${j['note']}',
-            'من ح/ ${names[j['dr']] ?? j['dr']}\nإلى ح/ ${names[j['cr']] ?? j['cr']}\n${day(j['created_at'])}',
-            fmt(j['amount']),
+            '${g.first['note']}',
+            [
+              for (final j in g)
+                if ('${j['dr']}' != '')
+                  'من ح/ ${names[j['dr']] ?? j['dr']}  ${fmt(j['amount'])}',
+              for (final j in g)
+                if ('${j['cr']}' != '')
+                  'إلى ح/ ${names[j['cr']] ?? j['cr']}  ${fmt(j['amount'])}',
+              day(g.first['created_at'])
+            ].join('\n'),
             null,
-            () => reverse(j)),
+            null,
+            () => reverse(g)),
       head('ملخص المحطة (منذ البداية)'),
       row('مبيعات العدادات', '', await sum('SELECT SUM(total) x FROM shifts WHERE station_id = ?')),
       row('المشتريات', '', await sum("SELECT SUM(total) x FROM invoices WHERE type = 'شراء' AND station_id = ?")),
