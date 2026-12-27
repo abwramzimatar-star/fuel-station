@@ -5,14 +5,40 @@ import 'package:sqflite/sqflite.dart';
 late Database db;
 const fuels = ['بنزين', 'ديزل', 'كيروسين'];
 const invoiceTypes = ['شراء', 'بيع', 'مرتجع شراء', 'مرتجع بيع'];
+const brand = Color(0xFF0B5D4E);
+Map<String, String> cfg = {};
+String? warning;
+String place(String id) =>
+    cfg['name_$id'] ??
+    (id == 'main' ? 'المخزن الرئيسي' : 'محطة ${id.substring(1)}');
+Map<String, String> places() =>
+    {for (final i in ['s1', 's2', 's3', 's4', 'main']) i: place(i)};
+
+Future<void> upgrade(Database d, int from, int to) async {
+  await d.execute('CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT)');
+  await d.execute(
+      'CREATE TABLE stock_moves(id INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT, from_loc TEXT, to_loc TEXT, fuel TEXT, qty REAL, note TEXT, created_at TEXT)');
+  await d.execute('ALTER TABLE invoices ADD COLUMN loc TEXT');
+  await d.execute('ALTER TABLE shifts ADD COLUMN fuel TEXT');
+}
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   db = await openDatabase(p.join(await getDatabasesPath(), 'fuel_v2.db'),
-      version: 1, onCreate: createDb);
+      version: 2, onUpgrade: upgrade, onCreate: (d, v) async {
+    await createDb(d, v);
+    await upgrade(d, 1, v);
+  });
+  for (final r in await db.query('settings')) {
+    cfg['${r['k']}'] = '${r['v']}';
+  }
   runApp(MaterialApp(
     debugShowCheckedModeBanner: false,
-    theme: ThemeData(colorSchemeSeed: const Color(0xFF0B5D4E)),
+    theme: ThemeData(
+        colorSchemeSeed: brand,
+        scaffoldBackgroundColor: const Color(0xFFF2F6F5),
+        appBarTheme: const AppBarTheme(
+            backgroundColor: brand, foregroundColor: Colors.white)),
     builder: (c, child) =>
         Directionality(textDirection: TextDirection.rtl, child: child!),
     home: const Home(),
@@ -87,6 +113,15 @@ Future<void> addStock(
   await t.rawUpdate(
       'UPDATE stock SET qty = qty + ? WHERE station_id = ? AND fuel = ?',
       [qty, station, fuel]);
+  if (qty >= 0) return;
+  final r = await t.query('stock',
+      where: 'station_id = ? AND fuel = ?', whereArgs: [station, fuel]);
+  if ((r.first['qty'] as num) >= -0.001) return;
+  if (cfg['neg'] != '1') {
+    throw StateError(
+        'الكمية غير كافية في ${place(station)}. يمكن السماح بالسالب من الإعدادات');
+  }
+  warning = 'تنبيه: رصيد $fuel في ${place(station)} أصبح بالسالب';
 }
 
 class Field {
@@ -115,7 +150,9 @@ class _HomeState extends State<Home> {
       Future<void> Function(Map<String, String>) save) async {
     final values = {
       for (final f in fields)
-        f.key: f.options?.keys.first ?? f.initial
+        f.key: f.options == null || f.options!.containsKey(f.initial)
+            ? f.initial
+            : f.options!.keys.first
     };
     var busy = false;
     await showDialog(
@@ -154,9 +191,13 @@ class _HomeState extends State<Home> {
                 if (busy) return;
                 busy = true;
                 try {
+                  warning = null;
                   await save(values);
                   if (c.mounted) Navigator.pop(c);
-                  if (mounted) setState(() {});
+                  if (mounted) {
+                    setState(() {});
+                    if (warning != null) message(StateError(warning!));
+                  }
                 } catch (e) {
                   busy = false;
                   if (mounted) message(e);
@@ -240,6 +281,7 @@ class _HomeState extends State<Home> {
         await t.insert('shifts', {
           'station_id': sid,
           'nozzle': fresh['name'],
+          'fuel': fresh['fuel'],
           'worker': need(v, 'worker'),
           'prev': prev,
           'curr': curr,
@@ -272,6 +314,7 @@ class _HomeState extends State<Home> {
         '': 'نقدي',
         for (final r in parties) '${r['id']}': '${r['name']} (${r['kind']})'
       }),
+      Field('loc', 'المخزن', options: places(), initial: sid),
       Field('fuel', 'الوقود', options: {for (final f in fuels) f: f}),
       Field('qty', 'الكمية باللتر', numeric: true),
       Field('price', 'سعر اللتر', numeric: true),
@@ -299,7 +342,7 @@ class _HomeState extends State<Home> {
         throw StateError('البيع أو الشراء الآجل يحتاج اسم الطرف');
       }
       await db.transaction((t) async {
-        await addStock(t, sid, v['fuel']!, stockSign * qty);
+        await addStock(t, v['loc']!, v['fuel']!, stockSign * qty);
         final box = v['box']!;
         await moveCash(t, stockSign > 0 ? box : null,
             stockSign < 0 ? box : null, paid, 'فاتورة $type', partyName, sid);
@@ -311,6 +354,7 @@ class _HomeState extends State<Home> {
         await t.insert('invoices', {
           'station_id': sid,
           'type': type,
+          'loc': v['loc'],
           'party': partyName,
           'fuel': v['fuel'],
           'qty': qty,
@@ -344,17 +388,25 @@ class _HomeState extends State<Home> {
         ...boxes
       }),
       if (kind == 'تحويل') Field('to', 'إلى صندوق', options: boxes),
-      Field('amount', 'المبلغ', numeric: true),
+      Field('amount', kind == 'جرد الصندوق' ? 'المبلغ الفعلي' : 'المبلغ',
+          numeric: true),
       Field('note', 'البيان'),
     ], (v) async {
-      final amount = positive(v, 'amount');
+      final amount = kind == 'جرد الصندوق'
+          ? number(need(v, 'amount'))
+          : positive(v, 'amount');
       final box = v['box']!;
       final note = v['note'] ?? '';
       if (kind == 'تحويل' && box == v['to']) {
         throw StateError('لا يمكن التحويل إلى الصندوق نفسه');
       }
       await db.transaction((t) async {
-        if (kind == 'تحويل') {
+        if (kind == 'جرد الصندوق') {
+          final r = await t.query('cashboxes', where: 'id = ?', whereArgs: [box]);
+          final diff = amount - (r.first['balance'] as num);
+          await moveCash(t, diff < 0 ? box : null, diff > 0 ? box : null,
+              diff.abs(), 'تسوية جرد صندوق', note, sid);
+        } else if (kind == 'تحويل') {
           await moveCash(t, box, v['to'], amount, kind, note, sid);
         } else if (kind == 'مصروف') {
           await moveCash(t, box, null, amount, kind, need(v, 'note'), sid);
@@ -411,13 +463,144 @@ class _HomeState extends State<Home> {
         });
       });
 
-  void count(String fuel, Object? qty) => form('جرد $fuel', [
-        Field('qty', 'الكمية الفعلية باللتر',
-            numeric: true, initial: fmt(qty)),
-      ], (v) async {
-        await db.rawInsert('INSERT OR REPLACE INTO stock VALUES(?, ?, ?)',
-            [station, fuel, number(need(v, 'qty'))]);
+  Future<void> stockAction(String kind) async {
+    final transfer = kind == 'تحويل مخزني';
+    await form(kind, [
+      Field('loc', transfer ? 'من مخزن' : 'المخزن',
+          options: places(), initial: station),
+      if (transfer) Field('to', 'إلى مخزن', options: places(), initial: 'main'),
+      if (kind == 'تسوية')
+        Field('dir', 'نوع التسوية',
+            options: {'in': 'زيادة', 'out': 'عجز أو تالف'}),
+      Field('fuel', 'الوقود', options: {for (final f in fuels) f: f}),
+      Field('qty', kind == 'جرد' ? 'الكمية الفعلية' : 'الكمية باللتر',
+          numeric: true),
+      Field('note', 'البيان'),
+    ], (v) async {
+      final loc = v['loc']!, fuel = v['fuel']!;
+      if (transfer && loc == v['to']) throw StateError('اختر مخزنين مختلفين');
+      await db.transaction((t) async {
+        var qty = kind == 'جرد' ? number(need(v, 'qty')) : positive(v, 'qty');
+        if (kind == 'جرد') {
+          final r = await t.query('stock',
+              where: 'station_id = ? AND fuel = ?', whereArgs: [loc, fuel]);
+          qty -= r.isEmpty ? 0 : r.first['qty'] as num;
+        }
+        if (v['dir'] == 'out') qty = -qty;
+        await addStock(t, loc, fuel, transfer ? -qty : qty);
+        if (transfer) await addStock(t, v['to']!, fuel, qty);
+        await t.insert('stock_moves', {
+          'type': kind,
+          'from_loc': loc,
+          'to_loc': transfer ? v['to'] : loc,
+          'fuel': fuel,
+          'qty': qty,
+          'note': v['note'],
+          'created_at': now(),
+        });
       });
+    });
+  }
+
+  void rename(Map<String, Object?> box) => form('تعديل اسم الصندوق', [
+        Field('name', 'الاسم', initial: '${box['name']}'),
+      ], (v) async {
+        await db.update('cashboxes', {'name': need(v, 'name')},
+            where: 'id = ?', whereArgs: [box['id']]);
+      });
+
+  void settings() => form('الإعدادات', [
+        for (final e in places().entries)
+          Field('name_${e.key}', 'اسم ${e.key == 'main' ? 'المخزن الرئيسي' : 'المحطة ${e.key.substring(1)}'}',
+              initial: e.value),
+        Field('neg', 'البيع بالسالب',
+            options: {'0': 'ممنوع', '1': 'مسموح مع تنبيه'},
+            initial: cfg['neg'] ?? '0'),
+      ], (v) async {
+        for (final e in v.entries) {
+          if (e.value.trim().isEmpty) continue;
+          await db.rawInsert('INSERT OR REPLACE INTO settings VALUES(?, ?)',
+              [e.key, e.value.trim()]);
+          cfg[e.key] = e.value.trim();
+        }
+      });
+
+  Widget tile(String title, Object? value, IconData icon, Color color,
+          [VoidCallback? tap, VoidCallback? hold]) =>
+      GestureDetector(
+        onTap: tap,
+        onLongPress: hold,
+        child: Container(
+          width: (MediaQuery.sizeOf(context).width - 32) / 2,
+          margin: const EdgeInsets.all(4),
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+              gradient: LinearGradient(
+                  colors: [color, Color.lerp(color, Colors.black, .3)!]),
+              borderRadius: BorderRadius.circular(20),
+              boxShadow: const [
+                BoxShadow(
+                    color: Colors.black26, blurRadius: 6, offset: Offset(0, 3))
+              ]),
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Icon(icon, color: Colors.white70, size: 28),
+            const SizedBox(height: 10),
+            Text(title, style: const TextStyle(color: Colors.white)),
+            FittedBox(
+                child: Text(fmt(value),
+                    style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 22,
+                        fontWeight: FontWeight.bold))),
+          ]),
+        ),
+      );
+
+  Future<List<Widget>> dashboard(
+      Widget Function(String, String, [String?]) row,
+      Widget Function(String) head) async {
+    Future<num> one(String sql) async =>
+        ((await db.rawQuery(sql)).first['x'] ?? 0) as num;
+    final cost = {
+      for (final r in await db.rawQuery(
+          "SELECT fuel, SUM(total)/SUM(qty) c FROM invoices WHERE type = 'شراء' GROUP BY fuel"))
+        r['fuel']: r['c'] as num
+    };
+    num value = 0, cogs = 0;
+    for (final r in await db.query('stock')) {
+      value += (r['qty'] as num) * (cost[r['fuel']] ?? 0);
+    }
+    for (final r in await db.rawQuery(
+        "SELECT fuel, SUM(curr - prev) q FROM shifts GROUP BY fuel UNION ALL SELECT fuel, SUM(CASE type WHEN 'بيع' THEN qty ELSE -qty END) q FROM invoices WHERE type IN ('بيع', 'مرتجع بيع') GROUP BY fuel")) {
+      cogs += (r['q'] as num) * (cost[r['fuel']] ?? 0);
+    }
+    final sales = await one('SELECT SUM(total) x FROM shifts') +
+        await one(
+            "SELECT SUM(CASE type WHEN 'بيع' THEN total ELSE -total END) x FROM invoices WHERE type IN ('بيع', 'مرتجع بيع')");
+    final expenses = await one(
+        "SELECT SUM(amount) x FROM cash_movements WHERE type = 'مصروف'");
+    return [
+      Wrap(children: [
+        tile('المتبقي عند العملاء',
+            await one("SELECT SUM(balance) x FROM parties WHERE kind = 'عميل'"),
+            Icons.people, const Color(0xFF1565C0)),
+        tile('المتبقي للموردين',
+            await one("SELECT SUM(balance) x FROM parties WHERE kind = 'مورد'"),
+            Icons.local_shipping, const Color(0xFFC62828)),
+        tile('قيمة المخزون', value, Icons.oil_barrel, const Color(0xFFEF6C00)),
+        tile('الصناديق والبنوك',
+            await one('SELECT SUM(balance) x FROM cashboxes'),
+            Icons.account_balance, brand, () => setState(() => tab = 3)),
+      ]),
+      head('قائمة الدخل المبسطة (كل المحطات)'),
+      row('صافي المبيعات', '', fmt(sales)),
+      row('تكلفة المبيعات (متوسط الشراء)', '', fmt(cogs)),
+      row('المصروفات', '', fmt(expenses)),
+      row('صافي الربح التقريبي', 'لا يشمل فروقات الجرد والتسويات',
+          fmt(sales - cogs - expenses)),
+    ];
+  }
 
   Future<List<Widget>> content() async {
     Widget row(String title, String sub, [String? end, VoidCallback? tap,
@@ -446,7 +629,8 @@ class _HomeState extends State<Home> {
         orderBy: table == 'nozzles' ? 'id' : 'id DESC',
         limit: 100);
 
-    if (tab == 0) {
+    if (tab == 0) return dashboard(row, head);
+    if (tab == 1) {
       final nozzles = await mine('nozzles');
       final shifts = await mine('shifts');
       return [
@@ -463,22 +647,28 @@ class _HomeState extends State<Home> {
               fmt(s['total'])),
       ];
     }
-    if (tab == 1) {
+    if (tab == 2) {
       final invoices = await mine('invoices');
-      final stock = await db
-          .query('stock', where: 'station_id = ?', whereArgs: [station]);
+      final moves =
+          await db.query('stock_moves', orderBy: 'id DESC', limit: 50);
+      final all = await db.query('stock');
       return [
-        Wrap(children: [button('فاتورة جديدة', addInvoice)]),
-        head('المخزون (اضغط للجرد)'),
-        for (final f in fuels)
-          () {
-            final q = stock
-                    .where((r) => r['fuel'] == f)
-                    .map((r) => r['qty'])
-                    .firstOrNull ??
-                0;
-            return row(f, 'لتر', fmt(q), () => count(f, q));
-          }(),
+        Wrap(children: [
+          button('فاتورة جديدة', addInvoice),
+          for (final k in ['تحويل مخزني', 'توريد مخزني', 'تسوية', 'جرد'])
+            button(k, () => stockAction(k)),
+        ]),
+        for (final loc in [station, 'main']) ...[
+          head('مخزون ${place(loc)}'),
+          for (final r in all.where((r) => r['station_id'] == loc))
+            row('${r['fuel']}', 'لتر', fmt(r['qty'])),
+        ],
+        head('حركة المخازن'),
+        for (final m in moves)
+          row(
+              '${m['type']} ${m['fuel']}',
+              '${day(m['created_at'])}\n${place('${m['from_loc']}')} إلى ${place('${m['to_loc']}')} ${m['note'] ?? ''}',
+              fmt(m['qty'])),
         head('الفواتير'),
         for (final i in invoices)
           row(
@@ -487,7 +677,7 @@ class _HomeState extends State<Home> {
               fmt(i['total'])),
       ];
     }
-    if (tab == 2) {
+    if (tab == 3) {
       final boxes = await db.query('cashboxes');
       final moves = await db.query('cash_movements',
           orderBy: 'id DESC', limit: 100);
@@ -498,9 +688,16 @@ class _HomeState extends State<Home> {
           button('مصروف', () => cashAction('مصروف')),
           button('سند قبض أو صرف', () => cashAction('سند')),
           button('رأس مال', () => cashAction('رأس مال')),
-          button('صندوق جديد', addBox),
+          button('جرد الصندوق', () => cashAction('جرد الصندوق')),
+          button('صندوق أو بنك جديد', addBox),
         ]),
-        for (final b in boxes) row('${b['name']}', 'الرصيد', fmt(b['balance'])),
+        head('اضغط مطولاً على الصندوق لتعديل اسمه'),
+        Wrap(children: [
+          for (final b in boxes)
+            tile('${b['name']}', b['balance'], Icons.account_balance_wallet,
+                b['station_id'] == null ? const Color(0xFF4527A0) : brand,
+                null, () => rename(b)),
+        ]),
         head('حركة جميع الصناديق'),
         for (final m in moves)
           row(
@@ -538,11 +735,15 @@ class _HomeState extends State<Home> {
         appBar: AppBar(
           title: const Text('حسابات المحطات'),
           actions: [
+            IconButton(
+                onPressed: settings, icon: const Icon(Icons.settings)),
             DropdownButton<String>(
               value: station,
+              dropdownColor: brand,
+              style: const TextStyle(color: Colors.white, fontSize: 16),
               items: [
                 for (var i = 1; i <= 4; i++)
-                  DropdownMenuItem(value: 's$i', child: Text('محطة $i'))
+                  DropdownMenuItem(value: 's$i', child: Text(place('s$i')))
               ],
               onChanged: (v) => setState(() => station = v!),
             ),
@@ -564,9 +765,11 @@ class _HomeState extends State<Home> {
           onDestinationSelected: (i) => setState(() => tab = i),
           destinations: const [
             NavigationDestination(
+                icon: Icon(Icons.dashboard), label: 'الرئيسية'),
+            NavigationDestination(
                 icon: Icon(Icons.local_gas_station), label: 'الوردية'),
             NavigationDestination(
-                icon: Icon(Icons.receipt_long), label: 'الفواتير'),
+                icon: Icon(Icons.receipt_long), label: 'المخزون'),
             NavigationDestination(
                 icon: Icon(Icons.account_balance_wallet), label: 'الصناديق'),
             NavigationDestination(icon: Icon(Icons.folder), label: 'السجلات'),
