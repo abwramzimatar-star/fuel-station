@@ -5,7 +5,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: read
+      contents: write
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
@@ -16,6 +16,20 @@ jobs:
         with:
           channel: stable
           cache: true
+      - name: Keep one signing key
+        run: |
+          if [ ! -f signing/debug.keystore ]; then
+            mkdir -p signing
+            keytool -genkeypair -keystore signing/debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            git config user.name "build-bot"
+            git config user.email "build-bot@users.noreply.github.com"
+            git add -f signing/debug.keystore
+            git commit -m "Add signing key"
+            git push
+          fi
+          dir="${ANDROID_USER_HOME:-$HOME/.android}"
+          mkdir -p "$dir"
+          cp signing/debug.keystore "$dir/debug.keystore"
       - name: Build release APK
         run: |
           flutter config --no-analytics
@@ -23,7 +37,7 @@ jobs:
           cp -f lib/main.dart app/lib/main.dart
           cd app
           rm -f test/widget_test.dart
-          flutter pub add sqflite path pdf excel_plus share_plus:^13.3.1
+          flutter pub add sqflite path pdf excel_plus share_plus:^13.3.1 file_selector
           mkdir -p assets
           curl -fL -o assets/font.ttf https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf
           sed -i 's/^flutter:$/flutter:\n  assets:\n    - assets\/font.ttf/' pubspec.yaml
