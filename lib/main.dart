@@ -305,19 +305,31 @@ Future<void> main() async {
 
 Future<void> openDb() async {
   db = await openDatabase(p.join(await getDatabasesPath(), 'fuel_v2.db'),
-      version: 5, onUpgrade: (d, f, t) async {
+      version: 6, onUpgrade: (d, f, t) async {
     await upgrade(d, f, t);
     if (f < 4) await upgrade4(d);
-    await upgrade5(d);
+    if (f < 5) await upgrade5(d);
+    await upgrade6(d);
   }, onCreate: (d, v) async {
     await createDb(d, v);
     await upgrade(d, 1, v);
     await upgrade4(d);
     await upgrade5(d);
+    await upgrade6(d);
   });
   for (final r in await db.query('settings')) {
     cfg['${r['k']}'] = '${r['v']}';
   }
+}
+
+Future<void> upgrade6(Database d) async {
+  await d.execute('ALTER TABLE parties ADD COLUMN grp TEXT');
+}
+
+String groupName(Object? g) {
+  final k = '${g ?? ''}';
+  if (k.isEmpty) return 'بدون مجموعة';
+  return places().containsKey(k) ? place(k) : k;
 }
 
 Future<void> upgrade5(Database d) async {
@@ -653,7 +665,9 @@ class _HomeState extends State<Home> {
       return;
     }
     final customers = {
-      for (final r in await db.query('parties', where: "kind = 'عميل'"))
+      for (final r in await db.query('parties',
+          where: "kind = 'عميل'",
+          orderBy: "CASE WHEN grp = '$station' THEN 0 ELSE 1 END, name"))
         'party:${r['id']}': '${r['name']}'
     };
     final sid = station;
@@ -937,16 +951,111 @@ class _HomeState extends State<Home> {
       });
 
   // السجلات
-  void addParty() => form('عميل أو مورد', [
-        Field('name', 'الاسم'),
+  Future<void> partyForm([Map<String, Object?>? party]) async {
+    final used = await db.rawQuery('SELECT DISTINCT grp FROM parties');
+    final groups = {
+      for (var i = 1; i <= 4; i++) 's$i': place('s$i'),
+      for (final r in used)
+        if ('${r['grp'] ?? ''}'.isNotEmpty) '${r['grp']}': groupName(r['grp']),
+      '': 'بدون مجموعة'
+    };
+    await form(party == null ? 'عميل أو مورد' : 'تعديل الحساب', [
+      Field('name', 'الاسم', initial: '${party?['name'] ?? ''}'),
+      if (party == null)
         Field('kind', 'النوع', options: {'عميل': 'عميل', 'مورد': 'مورد'}),
-      ], (v) async {
-        final name = need(v, 'name');
-        final same =
-            await db.query('parties', where: 'name = ?', whereArgs: [name]);
-        if (same.isNotEmpty) throw StateError('الاسم مسجل من قبل');
-        await db.insert('parties', {'name': name, 'kind': v['kind']});
+      Field('grp', 'المجموعة',
+          options: groups,
+          initial: party == null ? station : '${party['grp'] ?? ''}'),
+      Field('new', 'أو اكتب مجموعة جديدة'),
+    ], (v) async {
+      final name = need(v, 'name');
+      final added = (v['new'] ?? '').trim();
+      final grp = added.isEmpty ? v['grp'] : added;
+      final same = await db.query('parties',
+          where: 'name = ? AND id != ?',
+          whereArgs: [name, party?['id'] ?? -1]);
+      if (same.isNotEmpty) throw StateError('الاسم مسجل من قبل');
+      if (party == null) {
+        await db.insert(
+            'parties', {'name': name, 'kind': v['kind'], 'grp': grp});
+        return;
+      }
+      await db.transaction((t) async {
+        await t.update('parties', {'name': name, 'grp': grp},
+            where: 'id = ?', whereArgs: [party['id']]);
+        await t.update('invoices', {'party': name},
+            where: 'party = ? AND type LIKE ?',
+            whereArgs: [
+              party['name'],
+              party['kind'] == 'عميل' ? '%بيع' : '%شراء'
+            ]);
       });
+    });
+  }
+
+  Future<void> showGroup(Object? grp) async {
+    final list = await db.query('parties',
+        where: "IFNULL(grp, '') = ?",
+        whereArgs: ['${grp ?? ''}'],
+        orderBy: 'name');
+    num debit = 0, credit = 0;
+    final rows = <List<String>>[];
+    for (final r in list) {
+      final v = (r['balance'] as num) * (r['kind'] == 'عميل' ? 1 : -1);
+      v > 0 ? debit += v : credit -= v;
+      rows.add([
+        '${rows.length + 1}',
+        '${r['name']}',
+        fmt(v > 0 ? v : 0),
+        fmt(v < 0 ? -v : 0)
+      ]);
+    }
+    if (!mounted) return;
+    final title = 'كشف ${groupName(grp)}';
+    const headers = ['م', 'اسم الحساب', 'مدين', 'دائن'];
+    final all = [
+      ...rows,
+      ['', 'الإجمالي', fmt(debit), fmt(credit)]
+    ];
+    Future<void> send(String format) async {
+      try {
+        await shareReport(title, headers, all, format);
+      } catch (e) {
+        message(e);
+      }
+    }
+
+    await showDialog(
+        context: context,
+        builder: (c) => AlertDialog(
+              title: Text(title),
+              content: SizedBox(
+                  width: double.maxFinite,
+                  child: ListView(shrinkWrap: true, children: [
+                    for (var i = 0; i < list.length; i++)
+                      ListTile(
+                          title: Text(rows[i][1]),
+                          subtitle:
+                              Text('مدين ${rows[i][2]} | دائن ${rows[i][3]}'),
+                          onTap: () {
+                            Navigator.pop(c);
+                            statementForm('party:${list[i]['id']}');
+                          }),
+                    const Divider(),
+                    Text('إجمالي المدين ${fmt(debit)}'),
+                    Text('إجمالي الدائن ${fmt(credit)}'),
+                  ])),
+              actions: [
+                TextButton(
+                    onPressed: () => send('pdf'), child: const Text('PDF')),
+                TextButton(
+                    onPressed: () => send('xlsx'), child: const Text('Excel')),
+                TextButton(
+                    onPressed: () => Navigator.pop(c),
+                    child: const Text('إغلاق')),
+              ],
+            ));
+  }
 
   void addRecord() => form('موظف أو أصل', [
         Field('kind', 'النوع', options: {'موظف': 'موظف', 'أصل': 'أصل'}),
@@ -1025,12 +1134,14 @@ class _HomeState extends State<Home> {
       });
 
   Widget tile(String title, Object? value, IconData icon, Color color,
-          [VoidCallback? tap, VoidCallback? hold]) =>
+          [VoidCallback? tap, VoidCallback? hold, bool wide = false]) =>
       GestureDetector(
         onTap: tap,
         onLongPress: hold,
         child: Container(
-          width: (MediaQuery.sizeOf(context).width - 32) / 2,
+          width: wide
+              ? MediaQuery.sizeOf(context).width - 24
+              : (MediaQuery.sizeOf(context).width - 32) / 2,
           margin: const EdgeInsets.all(4),
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(
@@ -1220,7 +1331,7 @@ class _HomeState extends State<Home> {
             await one('SELECT SUM(balance) x FROM cashboxes'),
             Icons.account_balance, brand, () => setState(() => tab = 3)),
         tile('مصاريف مستحقة', due, Icons.schedule, const Color(0xFF6A1B9A),
-            () => setState(() => tab = 4)),
+            () => setState(() => tab = 4), null, true),
       ]),
       head('قائمة الدخل المبسطة (كل المحطات)'),
       row('صافي المبيعات', '', fmt(sales)),
@@ -1517,7 +1628,7 @@ class _HomeState extends State<Home> {
         final valid = (await test.query('sqlite_master',
                     where: "name = 'cashboxes'"))
                 .isNotEmpty &&
-            await test.getVersion() <= 5;
+            await test.getVersion() <= 6;
         await test.close();
         if (!valid) throw StateError('الملف ليس نسخة صالحة من هذا التطبيق');
         await db.close();
@@ -1753,16 +1864,25 @@ class _HomeState extends State<Home> {
             Icons.shopping_cart, const Color(0xFF1565C0)),
         tile('المصروفات',
             await sum("SELECT SUM(amount) x FROM cash_movements WHERE type = 'مصروف' AND station_id = ?"),
-            Icons.money_off, const Color(0xFFC62828)),
+            Icons.money_off, const Color(0xFFC62828), null, null, true),
       ]),
       Wrap(children: [
-        button('عميل أو مورد', addParty),
+        button('عميل أو مورد', partyForm),
         button('موظف أو أصل', addRecord),
       ]),
-      head('العملاء والموردون'),
-      for (final r in parties)
-        row('${r['name']}',
-            r['kind'] == 'عميل' ? 'عميل، عليه' : 'مورد، له', fmt(r['balance'])),
+      head('العملاء والموردون: اضغط المجموعة أو الاسم للكشف، ومطولاً للتعديل'),
+      for (final g in {for (final r in parties) '${r['grp'] ?? ''}'}) ...[
+        GestureDetector(
+            onTap: () => showGroup(g),
+            child: head('${groupName(g)}  ◂ كشف المجموعة')),
+        for (final r in parties.where((r) => '${r['grp'] ?? ''}' == g))
+          row(
+              '${r['name']}',
+              r['kind'] == 'عميل' ? 'عميل، عليه' : 'مورد، له',
+              fmt(r['balance']),
+              () => statementForm('party:${r['id']}'),
+              () => partyForm(r)),
+      ],
       head('الموظفون والأصول'),
       for (final r in records)
         row('${r['name']}', '${r['kind']} ${r['note'] ?? ''}',
