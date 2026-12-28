@@ -1,4 +1,6 @@
+import 'dart:io';
 import 'dart:typed_data';
+import 'package:file_selector/file_selector.dart';
 import 'package:excel_plus/excel_plus.dart' as xl;
 import 'package:flutter/material.dart';
 import 'package:pdf/pdf.dart';
@@ -9,7 +11,7 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 late Database db;
-const fuels = ['بنزين', 'ديزل', 'كيروسين'];
+const fuels = ['بترول', 'ديزل', 'كيروسين'];
 const invoiceTypes = ['شراء', 'بيع', 'مرتجع شراء', 'مرتجع بيع'];
 const brand = Color(0xFF0B5D4E);
 Map<String, String> cfg = {};
@@ -71,7 +73,7 @@ Future<void> upgrade4(Database d) async {
       await d.insert('nozzles', {
         'station_id': 's$i',
         'name': n,
-        'fuel': n.startsWith('ديزل') ? 'ديزل' : 'بنزين',
+        'fuel': n.startsWith('ديزل') ? 'ديزل' : 'بترول',
         'price': 0,
         'last_reading': 0
       });
@@ -81,7 +83,7 @@ Future<void> upgrade4(Database d) async {
 
 Color fuelColor(Object? f) => f == 'ديزل'
     ? const Color(0xFFE65100)
-    : f == 'بنزين'
+    : f == 'بترول'
         ? const Color(0xFF2E7D32)
         : const Color(0xFF1565C0);
 
@@ -287,18 +289,7 @@ Future<void> upgrade(Database d, int from, int to) async {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  db = await openDatabase(p.join(await getDatabasesPath(), 'fuel_v2.db'),
-      version: 4, onUpgrade: (d, f, t) async {
-    await upgrade(d, f, t);
-    await upgrade4(d);
-  }, onCreate: (d, v) async {
-    await createDb(d, v);
-    await upgrade(d, 1, v);
-    await upgrade4(d);
-  });
-  for (final r in await db.query('settings')) {
-    cfg['${r['k']}'] = '${r['v']}';
-  }
+  await openDb();
   runApp(MaterialApp(
     debugShowCheckedModeBanner: false,
     theme: ThemeData(
@@ -310,6 +301,61 @@ Future<void> main() async {
         Directionality(textDirection: TextDirection.rtl, child: child!),
     home: const Home(),
   ));
+}
+
+Future<void> openDb() async {
+  db = await openDatabase(p.join(await getDatabasesPath(), 'fuel_v2.db'),
+      version: 5, onUpgrade: (d, f, t) async {
+    await upgrade(d, f, t);
+    if (f < 4) await upgrade4(d);
+    await upgrade5(d);
+  }, onCreate: (d, v) async {
+    await createDb(d, v);
+    await upgrade(d, 1, v);
+    await upgrade4(d);
+    await upgrade5(d);
+  });
+  for (final r in await db.query('settings')) {
+    cfg['${r['k']}'] = '${r['v']}';
+  }
+}
+
+Future<void> upgrade5(Database d) async {
+  await d.execute('ALTER TABLE invoices ADD COLUMN box TEXT');
+  await d.execute('ALTER TABLE invoices ADD COLUMN party_id TEXT');
+  await d.execute('ALTER TABLE invoices ADD COLUMN move_id INTEGER');
+  for (final t in ['nozzles', 'stock', 'invoices', 'shifts', 'stock_moves']) {
+    await d.execute("UPDATE $t SET fuel = 'بترول' WHERE fuel = 'بن' || 'زين'");
+  }
+}
+
+const looks = [
+  ('فاتورة', Icons.receipt_long, Color(0xFF1565C0)),
+  ('تحويل', Icons.swap_horiz, Color(0xFF00897B)),
+  ('توريد', Icons.download, Color(0xFF2E7D32)),
+  ('تسوية', Icons.tune, Color(0xFFEF6C00)),
+  ('جرد', Icons.fact_check, Color(0xFF6A1B9A)),
+  ('قيد', Icons.balance, Color(0xFF4527A0)),
+  ('كشف', Icons.description, Color(0xFF00838F)),
+  ('مستحق', Icons.schedule, Color(0xFFAD1457)),
+  ('مصروف', Icons.money_off, Color(0xFFC62828)),
+  ('سند', Icons.payments, Color(0xFF5D4037)),
+  ('رأس', Icons.savings, Color(0xFF283593)),
+  ('صندوق', Icons.account_balance, brand),
+  ('حساب', Icons.add_card, Color(0xFF37474F)),
+  ('Excel', Icons.table_view, Color(0xFF1B5E20)),
+  ('عميل', Icons.person_add, Color(0xFF1565C0)),
+  ('موظف', Icons.badge, Color(0xFF6D4C41)),
+  ('مسدس', Icons.local_gas_station, Color(0xFFE65100)),
+  ('احتياطية', Icons.backup, Color(0xFF00695C)),
+  ('استعادة', Icons.restore, Color(0xFFB71C1C)),
+];
+
+(IconData, Color) look(String s) {
+  for (final (key, icon, color) in looks) {
+    if (s.contains(key)) return (icon, color);
+  }
+  return (Icons.article, brand);
 }
 
 Future<void> createDb(Database d, int v) async {
@@ -796,6 +842,12 @@ class _HomeState extends State<Home> {
           'station_id': sid,
           'type': type,
           'loc': v['loc'],
+          'box': box,
+          'party_id': v['party'],
+          'move_id': paid > 0
+              ? (await t.rawQuery('SELECT MAX(id) x FROM cash_movements'))
+                  .first['x']
+              : null,
           'party': partyName,
           'fuel': v['fuel'],
           'qty': qty,
@@ -889,8 +941,11 @@ class _HomeState extends State<Home> {
         Field('name', 'الاسم'),
         Field('kind', 'النوع', options: {'عميل': 'عميل', 'مورد': 'مورد'}),
       ], (v) async {
-        await db.insert(
-            'parties', {'name': need(v, 'name'), 'kind': v['kind']});
+        final name = need(v, 'name');
+        final same =
+            await db.query('parties', where: 'name = ?', whereArgs: [name]);
+        if (same.isNotEmpty) throw StateError('الاسم مسجل من قبل');
+        await db.insert('parties', {'name': name, 'kind': v['kind']});
       });
 
   void addRecord() => form('موظف أو أصل', [
@@ -1142,6 +1197,17 @@ class _HomeState extends State<Home> {
               onPressed: reportForm,
               icon: const Icon(Icons.picture_as_pdf),
               label: const Text('التقارير PDF و Excel'))),
+      Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+        FilledButton.icon(
+            onPressed: backup,
+            icon: const Icon(Icons.backup),
+            label: const Text('نسخة احتياطية')),
+        const SizedBox(width: 8),
+        OutlinedButton.icon(
+            onPressed: restore,
+            icon: const Icon(Icons.restore),
+            label: const Text('استعادة')),
+      ]),
       Wrap(children: [
         tile('المتبقي عند العملاء',
             await one("SELECT SUM(balance) x FROM parties WHERE kind = 'عميل'"),
@@ -1396,11 +1462,80 @@ class _HomeState extends State<Home> {
     if (mounted) message(StateError('تم النسخ، الصقه في Excel'));
   }
 
+  void cancelInvoice(Map<String, Object?> i) =>
+      form('إلغاء الفاتورة ${i['id']}؟', [], (_) async {
+        if (i['box'] == null) {
+          throw StateError('لا يمكن إلغاء فاتورة من النسخة القديمة');
+        }
+        final type = '${i['type']}';
+        final sign = (type == 'شراء' || type == 'مرتجع بيع') ? 1 : -1;
+        final paid = (i['paid'] as num).toDouble();
+        final rest = (i['total'] as num) - paid;
+        await db.transaction((t) async {
+          await addStock(t, '${i['loc']}', '${i['fuel']}',
+              -sign * (i['qty'] as num).toDouble());
+          await side(t, 'box:${i['box']}', sign * paid);
+          if ('${i['party_id']}'.isNotEmpty) {
+            await t.rawUpdate(
+                'UPDATE parties SET balance = balance - ? WHERE id = ?',
+                [type.startsWith('مرتجع') ? -rest : rest, i['party_id']]);
+          }
+          await t.delete('cash_movements',
+              where: 'id = ?', whereArgs: [i['move_id'] ?? -1]);
+          await t.delete('invoices', where: 'id = ?', whereArgs: [i['id']]);
+        });
+      });
+
+  Future<void> backup() async {
+    try {
+      final path = db.path;
+      await db.close();
+      final Uint8List bytes;
+      try {
+        bytes = await File(path).readAsBytes();
+      } finally {
+        await openDb();
+      }
+      final date = now().substring(0, 10);
+      await SharePlus.instance.share(ShareParams(
+          files: [XFile.fromData(bytes, mimeType: 'application/octet-stream')],
+          fileNameOverrides: ['fuel_backup_$date.db']));
+    } catch (e) {
+      message(e);
+    }
+  }
+
+  void restore() =>
+      form('استعادة نسخة؟ ستحل محل البيانات الحالية', [], (_) async {
+        final file = await openFile();
+        if (file == null) throw StateError('لم يتم اختيار ملف');
+        final path = db.path;
+        final temp = File('$path.new');
+        await temp.writeAsBytes(await file.readAsBytes(), flush: true);
+        final test = await openDatabase(temp.path,
+            readOnly: true, singleInstance: false);
+        final valid = (await test.query('sqlite_master',
+                    where: "name = 'cashboxes'"))
+                .isNotEmpty &&
+            await test.getVersion() <= 5;
+        await test.close();
+        if (!valid) throw StateError('الملف ليس نسخة صالحة من هذا التطبيق');
+        await db.close();
+        await temp.rename(path);
+        cfg.clear();
+        await openDb();
+      });
+
   Future<List<Widget>> content() async {
     Widget row(String title, String sub, [String? end, VoidCallback? tap,
             VoidCallback? hold]) =>
         Card(
             child: ListTile(
+                leading: CircleAvatar(
+                    backgroundColor: title.contains('ديزل')
+                        ? fuelColor('ديزل')
+                        : look(title).$2,
+                    child: Icon(look(title).$1, color: Colors.white, size: 18)),
                 title: Text(title),
                 subtitle: Text(sub),
                 trailing: end == null
@@ -1410,12 +1545,42 @@ class _HomeState extends State<Home> {
                             fontSize: 16, fontWeight: FontWeight.bold)),
                 onTap: tap,
                 onLongPress: hold));
-    Widget head(String s) => Padding(
-        padding: const EdgeInsets.all(8),
-        child: Text(s, style: Theme.of(context).textTheme.titleMedium));
-    Widget button(String s, VoidCallback f) => Padding(
-        padding: const EdgeInsets.all(4),
-        child: FilledButton.tonal(onPressed: f, child: Text(s)));
+    Widget head(String s) => Container(
+        width: double.infinity,
+        margin: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+            color: brand.withAlpha(30),
+            borderRadius: BorderRadius.circular(12)),
+        child: Text(s,
+            style: const TextStyle(
+                color: brand, fontSize: 16, fontWeight: FontWeight.bold)));
+    Widget button(String s, VoidCallback f) {
+      final (icon, color) = look(s);
+      return GestureDetector(
+        onTap: f,
+        child: Container(
+          width: (MediaQuery.sizeOf(context).width - 40) / 3,
+          height: 92,
+          margin: const EdgeInsets.all(4),
+          padding: const EdgeInsets.all(6),
+          decoration: BoxDecoration(
+              gradient: LinearGradient(
+                  colors: [color, Color.lerp(color, Colors.black, .3)!]),
+              borderRadius: BorderRadius.circular(18)),
+          child:
+              Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+            Icon(icon, color: Colors.white),
+            const SizedBox(height: 4),
+            Text(s,
+                textAlign: TextAlign.center,
+                maxLines: 2,
+                style: const TextStyle(color: Colors.white, fontSize: 12)),
+          ]),
+        ),
+      );
+    }
+
     String day(Object? s) => '$s'.substring(0, 16).replaceFirst('T', ' ');
     Future<List<Map<String, Object?>>> mine(String table) => db.query(table,
         where: 'station_id = ?',
@@ -1464,8 +1629,19 @@ class _HomeState extends State<Home> {
         ]),
         for (final loc in [station, 'main']) ...[
           head('مخزون ${place(loc)}'),
-          for (final r in all.where((r) => r['station_id'] == loc))
-            row('${r['fuel']}', 'لتر', fmt(r['qty'])),
+          Wrap(children: [
+            for (final f in fuels)
+              tile(
+                  f,
+                  all
+                          .where((r) =>
+                              r['station_id'] == loc && r['fuel'] == f)
+                          .map((r) => r['qty'])
+                          .firstOrNull ??
+                      0,
+                  Icons.oil_barrel,
+                  fuelColor(f))
+          ]),
         ],
         head('حركة المخازن'),
         for (final m in moves)
@@ -1473,13 +1649,14 @@ class _HomeState extends State<Home> {
               '${m['type']} ${m['fuel']}',
               '${day(m['created_at'])}\n${place('${m['from_loc']}')} إلى ${place('${m['to_loc']}')} ${m['note'] ?? ''}',
               fmt(m['qty'])),
-        head('الفواتير (اضغط الفاتورة لإصدارها)'),
+        head('الفواتير: اضغط للإصدار، ومطولاً للإلغاء'),
         for (final i in invoices)
           row(
               '${i['type']} ${i['fuel']} - ${i['party']}',
               '${day(i['created_at'])}\n${fmt(i['qty'])} لتر، المدفوع ${fmt(i['paid'])}',
               fmt(i['total']),
-              () => invoiceForm(i)),
+              () => invoiceForm(i),
+              () => cancelInvoice(i)),
       ];
     }
     if (tab == 3) {
@@ -1511,8 +1688,8 @@ class _HomeState extends State<Home> {
               fmt(m['amount'])),
       ];
     }
-    Future<String> sum(String sql) async =>
-        fmt((await db.rawQuery(sql, [station])).first['x']);
+    Future<num> sum(String sql) async =>
+        ((await db.rawQuery(sql, [station])).first['x'] ?? 0) as num;
     final parties = await db.query('parties');
     final records = await db.query('records');
     final trial = await trialBalance();
@@ -1539,8 +1716,11 @@ class _HomeState extends State<Home> {
       head('ميزان المراجعة (كل المحطات)'),
       for (final e in trial.entries)
         row(e.key, e.value > 0 ? 'مدين' : 'دائن', fmt(e.value.abs())),
-      row('إجمالي المدين ${fmt(debit)}', 'إجمالي الدائن ${fmt(credit)}',
-          (debit - credit).abs() < 0.01 ? 'متوازن' : 'غير متوازن'),
+      Wrap(children: [
+        tile('إجمالي المدين', debit, Icons.south_west, const Color(0xFF00897B)),
+        tile('إجمالي الدائن', credit, Icons.north_east, const Color(0xFF6A1B9A)),
+      ]),
+      head((debit - credit).abs() < 0.01 ? 'الميزان متوازن' : 'الميزان غير متوازن'),
       head('قيود اليومية (اضغط مطولاً لعكس القيد)'),
       for (final g in () {
         final m = <String, List<Map<String, Object?>>>{};
@@ -1564,9 +1744,17 @@ class _HomeState extends State<Home> {
             null,
             () => reverse(g)),
       head('ملخص المحطة (منذ البداية)'),
-      row('مبيعات العدادات', '', await sum('SELECT SUM(total) x FROM shifts WHERE station_id = ?')),
-      row('المشتريات', '', await sum("SELECT SUM(total) x FROM invoices WHERE type = 'شراء' AND station_id = ?")),
-      row('المصروفات', '', await sum("SELECT SUM(amount) x FROM cash_movements WHERE type = 'مصروف' AND station_id = ?")),
+      Wrap(children: [
+        tile('مبيعات العدادات',
+            await sum('SELECT SUM(total) x FROM shifts WHERE station_id = ?'),
+            Icons.local_gas_station, const Color(0xFF2E7D32)),
+        tile('المشتريات',
+            await sum("SELECT SUM(total) x FROM invoices WHERE type = 'شراء' AND station_id = ?"),
+            Icons.shopping_cart, const Color(0xFF1565C0)),
+        tile('المصروفات',
+            await sum("SELECT SUM(amount) x FROM cash_movements WHERE type = 'مصروف' AND station_id = ?"),
+            Icons.money_off, const Color(0xFFC62828)),
+      ]),
       Wrap(children: [
         button('عميل أو مورد', addParty),
         button('موظف أو أصل', addRecord),
