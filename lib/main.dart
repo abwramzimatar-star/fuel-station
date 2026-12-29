@@ -391,13 +391,14 @@ Future<void> main() async {
 
 Future<void> openDb() async {
   db = await openDatabase(p.join(await getDatabasesPath(), 'fuel_v2.db'),
-      version: 8, onUpgrade: (d, f, t) async {
+      version: 9, onUpgrade: (d, f, t) async {
     await upgrade(d, f, t);
     if (f < 4) await upgrade4(d);
     if (f < 5) await upgrade5(d);
     if (f < 6) await upgrade6(d);
     if (f < 7) await upgrade7(d);
     await upgrade8(d);
+    await upgrade9(d);
   }, onCreate: (d, v) async {
     await createDb(d, v);
     await upgrade(d, 1, v);
@@ -406,10 +407,12 @@ Future<void> openDb() async {
     await upgrade6(d);
     await upgrade7(d);
     await upgrade8(d);
+    await upgrade9(d);
   });
   for (final r in await db.query('settings')) {
     cfg['${r['k']}'] = '${r['v']}';
   }
+  await loadSession();
 }
 
 Future<void> upgrade6(Database d) async {
@@ -493,6 +496,54 @@ const currencies = {
   'OMR': 'ريال عماني'
 };
 String fxName(String c) => 'عملة ${currencies[c]}';
+
+const screens = {
+  'home': 'ملخص المحطة',
+  'shift': 'إغلاق وردية المسدسات',
+  'daily': 'الوردية اليومية',
+  'edit': 'تعديل وإلغاء الوردية',
+  'jard': 'جرد الوردية',
+  'buyfx': 'شراء العملات',
+  'stock': 'مخزون المحطة',
+  'invoice': 'فاتورة جديدة',
+  'cash': 'صندوق المحطة',
+  'receipt': 'سند قبض',
+  'payment': 'سند صرف',
+  'expense': 'مصروف',
+  'statement': 'كشف عملاء المحطة',
+};
+const defaultRules =
+    'لا تشارك رابط التطبيق مع أحد.\nالتثبيت: افتح ملف APK ووافق على التثبيت.\nلا تحذف التطبيق، وسلّم النسخة الاحتياطية للمدير يومياً.';
+Map<String, Object?>? user; // null = المدير
+
+bool can(String key) =>
+    user == null || '${user!['perms']}'.split(',').contains(key);
+
+Future<void> loadSession() async {
+  user = null;
+  final id = cfg['session'] ?? '';
+  if (id.isEmpty) return;
+  final r = await db
+      .query('users', where: 'id = ? AND active = 1', whereArgs: [id]);
+  user = r.isEmpty
+      ? {'name': 'موقوف', 'station_id': 's1', 'perms': ''}
+      : r.first;
+}
+
+// العامل لا يرى إلا عملاء ومورّدي محطته
+Future<List<Map<String, Object?>>> people([String? kind]) {
+  final where = [
+    if (kind != null) "kind = '$kind'",
+    if (user != null) "grp = '${user!['station_id']}'"
+  ];
+  return db.query('parties',
+      where: where.isEmpty ? null : where.join(' AND '), orderBy: 'name');
+}
+
+Future<void> upgrade9(Database d) async {
+  await d.execute(
+      'CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, phone TEXT, station_id TEXT, pin TEXT, active INTEGER, perms TEXT)');
+}
 
 Future<void> upgrade8(Database d) async {
   await d.execute(
@@ -618,8 +669,8 @@ class Home extends StatefulWidget {
 }
 
 class _HomeState extends State<Home> {
-  String station = 's1';
-  int tab = 0;
+  String station = '${user?['station_id'] ?? 's1'}';
+  int tab = user == null ? 0 : 1;
 
   void message(Object e) {
     showDialog<void>(
@@ -756,6 +807,9 @@ class _HomeState extends State<Home> {
 
   Future<Map<String, String>> options(String table,
       {String? where, bool none = false}) async {
+    if (user != null && table == 'cashboxes') {
+      where = "id = '${user!['station_id']}'";
+    }
     final rows = await db.query(table, where: where);
     return {
       if (none) '': 'بدون',
@@ -868,6 +922,7 @@ class _HomeState extends State<Home> {
       ];
 
   Future<void> closeShift(Map<String, Object?> n) async {
+    if (deny('shift')) return;
     final prev = (n['last_reading'] as num).toDouble();
     final price = (n['price'] as num).toDouble();
     if (price <= 0) {
@@ -875,14 +930,13 @@ class _HomeState extends State<Home> {
       return;
     }
     final customers = {
-      for (final r in await db.query('parties',
-          where: "kind = 'عميل'",
-          orderBy: "CASE WHEN grp = '$station' THEN 0 ELSE 1 END, name"))
+      for (final r in await people('عميل'))
         'party:${r['id']}': '${r['name']}'
     };
     final sid = station;
     final workers = [
-      for (final r in await db.rawQuery('SELECT DISTINCT worker FROM shifts'))
+      for (final r in await db.rawQuery(
+          'SELECT DISTINCT worker FROM shifts WHERE station_id = ?', [station]))
         '${r['worker']}'
     ];
     final stock = await db.query('stock',
@@ -1040,6 +1094,7 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> buyCurrency() async {
+    if (deny('buyfx')) return;
     final boxes = await options('cashboxes');
     final sid = station;
     await form('شراء عملة', [
@@ -1084,11 +1139,13 @@ class _HomeState extends State<Home> {
       ]));
 
   Future<void> dailyShift() async {
+    if (deny('daily')) return;
     final sid = station;
     final nozzles = await db.query('nozzles',
         where: 'station_id = ?', whereArgs: [sid], orderBy: 'id');
     final workers = [
-      for (final r in await db.rawQuery('SELECT DISTINCT worker FROM shifts'))
+      for (final r in await db.rawQuery(
+          'SELECT DISTINCT worker FROM shifts WHERE station_id = ?', [station]))
         '${r['worker']}'
     ];
     final stock = {
@@ -1097,8 +1154,7 @@ class _HomeState extends State<Home> {
         r['fuel']: r['qty'] as num
     };
     final customers = {
-      for (final r in await db.query('parties',
-          where: "kind = 'عميل'", orderBy: 'name'))
+      for (final r in await people('عميل'))
         'party:${r['id']}': '${r['name']}'
     };
     final meta = newMeta();
@@ -1467,7 +1523,10 @@ class _HomeState extends State<Home> {
                                     child: const Text('حفظ الوردية'))),
                             TextButton.icon(
                                 onPressed: buyCurrency,
-                                icon: const Icon(Icons.currency_exchange,
+                                icon: Icon(
+                                    can('buyfx')
+                                        ? Icons.currency_exchange
+                                        : Icons.lock,
                                     size: 18),
                                 label: const Text('شراء عملة')),
                           ])),
@@ -1475,12 +1534,13 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> coverShift(Map<String, Object?> r) async {
+    if (deny('edit')) return;
     if (r['actual'] == null) return;
     final all = {
       for (final a in ['المصروفات', 'الرواتب', 'الإيجار']) a: a,
       for (final a in await db.query('accounts', where: "kind = 'مصروف'"))
         '${a['name']}': '${a['name']}',
-      for (final p in await db.query('parties', where: "kind = 'عميل'"))
+      for (final p in await people('عميل'))
         'party:${p['id']}': '${p['name']}'
     };
     final lines = [Line()];
@@ -1573,7 +1633,8 @@ class _HomeState extends State<Home> {
 
   // الفواتير
   Future<void> addInvoice() async {
-    final parties = [...await db.query('parties')];
+    if (deny('invoice')) return;
+    final parties = [...await people()];
     final boxes = await options('cashboxes',
         where: "station_id = '$station' OR station_id IS NULL");
     final sid = station;
@@ -1585,7 +1646,8 @@ class _HomeState extends State<Home> {
       }),
       Field('newName', 'أو اسم عميل/مورد جديد'),
       Field('phone', 'جوال أو ملاحظة للجديد'),
-      Field('loc', 'المخزن', options: places(), initial: sid),
+      Field('loc', 'المخزن',
+          options: user == null ? places() : {sid: place(sid)}, initial: sid),
       Field('fuel', 'الوقود', options: {for (final f in fuels) f: f}),
       Field('qty', 'الكمية باللتر', numeric: true),
       Field('price', 'سعر اللتر', numeric: true),
@@ -1607,6 +1669,9 @@ class _HomeState extends State<Home> {
         final found =
             await db.query('parties', where: 'name = ?', whereArgs: [added]);
         if (found.isNotEmpty) {
+          if (user != null && found.first['grp'] != sid) {
+            throw StateError('الاسم مسجل في محطة أخرى');
+          }
           v['party'] = '${found.first['id']}';
         } else {
           if (!await confirm(
@@ -1668,8 +1733,9 @@ class _HomeState extends State<Home> {
 
   // الصناديق
   Future<void> cashAction(String kind) async {
+    if (deny(const {'سند قبض': 'receipt', 'سند صرف': 'payment', 'مصروف': 'expense'}[kind] ?? 'admin')) return;
     final boxes = await options('cashboxes');
-    final parties = await db.query('parties');
+    final parties = await people();
     final sid = station;
     if (kind.startsWith('سند') && parties.isEmpty) {
       message(StateError('أضف عميلاً أو مورداً أولاً'));
@@ -1778,6 +1844,7 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> showGroup(Object? grp) async {
+    if (user != null && (grp != station || deny('statement'))) return;
     final list = await db.query('parties',
         where: "IFNULL(grp, '') = ?",
         whereArgs: ['${grp ?? ''}'],
@@ -2095,6 +2162,7 @@ class _HomeState extends State<Home> {
 
   Future<void> view(String name,
       [(List<String>, List<List<String>>)? data]) async {
+    if (data == null && deny('admin')) return;
     final (headers, rows) = data ?? await report(name);
     if (!mounted) return;
     Color tint(List<String> r) {
@@ -2223,7 +2291,14 @@ class _HomeState extends State<Home> {
     ];
   }
 
-  Future<Map<String, String>> accounts() async => {
+  Future<Map<String, String>> accounts() async => user != null
+      ? {
+          for (final a in ['المصروفات', 'الرواتب', 'الإيجار']) a: a,
+          'box:$station': 'صندوق ${place(station)}',
+          for (final r in await people('عميل'))
+            'party:${r['id']}': '${r['name']}'
+        }
+      : {
         for (final a in baseAccounts) a: a,
         for (final r in await db.query('accounts'))
           '${r['name']}': '${r['name']}',
@@ -2244,10 +2319,12 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> voucher({bool jard = false}) async {
+    if (deny(jard ? 'jard' : 'admin')) return;
     final all = await accounts();
     final boxes = {
-      '': 'بدون (قيد يدوي)',
-      for (final b in await db.query('cashboxes'))
+      if (user == null) '': 'بدون (قيد يدوي)',
+      for (final b in await db.query('cashboxes',
+          where: user == null ? null : "id = '$station'"))
         'box:${b['id']}': '${b['name']}'
     };
     var counter = jard ? 'box:$station' : '';
@@ -2542,10 +2619,23 @@ class _HomeState extends State<Home> {
   }
 
   Future<void> statementForm([String? key]) async {
-    final labels = {
-      ...await accounts(),
-      for (final l in places().entries) 'stock:${l.key}': 'مخزون ${l.value}'
-    };
+    final labels = user == null
+        ? {
+            ...await accounts(),
+            for (final l in places().entries)
+              'stock:${l.key}': 'مخزون ${l.value}'
+          }
+        : {
+            if (can('statement'))
+              for (final r in await people('عميل'))
+                'party:${r['id']}': '${r['name']}',
+            if (can('cash')) 'box:$station': 'صندوق ${place(station)}',
+            if (can('stock')) 'stock:$station': 'مخزون ${place(station)}'
+          };
+    if (labels.isEmpty || (key != null && !labels.containsKey(key))) {
+      locked();
+      return;
+    }
     var account = key, mode = 'detail', cur = 'all', busy = false;
     final today = now().substring(0, 10);
     var from = '${today.substring(0, 8)}01', to = today;
@@ -2792,7 +2882,7 @@ class _HomeState extends State<Home> {
         final valid = (await test.query('sqlite_master',
                     where: "name = 'cashboxes'"))
                 .isNotEmpty &&
-            await test.getVersion() <= 8;
+            await test.getVersion() <= 9;
         await test.close();
         if (!valid) throw StateError('الملف ليس نسخة صالحة من هذا التطبيق');
         await db.close();
@@ -2801,7 +2891,391 @@ class _HomeState extends State<Home> {
         await openDb();
       });
 
+  void locked() => message(StateError('غير مفعّل لصلاحياتك'));
+
+  bool deny(String key) {
+    if (can(key)) return false;
+    locked();
+    return true;
+  }
+
+  bool tabOpen(int i) => const [
+        ['home'],
+        ['shift', 'daily', 'jard', 'buyfx', 'edit'],
+        ['stock', 'invoice'],
+        ['cash', 'receipt', 'payment', 'expense'],
+        ['statement']
+      ][i]
+          .any(can);
+
+  Widget action(String key, String title, IconData icon, Color color,
+      VoidCallback run,
+      [String sub = '']) {
+    final ok = can(key);
+    return Opacity(
+        opacity: ok ? 1 : .4,
+        child: Card(
+            color: color.withAlpha(35),
+            child: ListTile(
+                leading: Icon(icon, color: color, size: 30),
+                title: Text(title),
+                subtitle: ok && sub.isNotEmpty ? Text(sub) : null,
+                trailing: ok ? null : const Icon(Icons.lock),
+                onTap: ok ? run : locked)));
+  }
+
+  Future<List<Widget>> workerContent() async {
+    final sid = station;
+    Future<num> one(String sql, List<Object?> args) async =>
+        ((await db.rawQuery(sql, args)).first['x'] ?? 0) as num;
+    final title = Card(
+        child: ListTile(
+            leading: const Icon(Icons.person),
+            title: Text('${user!['name']} - ${place(sid)}')));
+    if (!tabOpen(tab)) return [title, action('none', 'غير مفعّل', Icons.block, Colors.grey, locked)];
+    switch (tab) {
+      case 0:
+        final sales = await one(
+            'SELECT SUM(total) x FROM shifts WHERE station_id = ? AND created_at LIKE ?',
+            [sid, '${now().substring(0, 10)}%']);
+        final due = await one(
+            "SELECT SUM(balance) x FROM parties WHERE kind = 'عميل' AND grp = ?",
+            [sid]);
+        return [
+          title,
+          action('home', 'مبيعات اليوم', Icons.today, brand, () {}, fmt(sales)),
+          action('home', 'ديون عملاء المحطة', Icons.people, Colors.indigo,
+              () {}, fmt(due)),
+        ];
+      case 1:
+        final nozzles = await db.query('nozzles',
+            where: 'station_id = ?', whereArgs: [sid], orderBy: 'id');
+        final log = can('shift') || can('daily') || can('edit')
+            ? await db.query('shifts',
+                where: 'station_id = ?',
+                whereArgs: [sid],
+                orderBy: 'id DESC',
+                limit: 50)
+            : <Map<String, Object?>>[];
+        return [
+          title,
+          for (final n in nozzles)
+            action(
+                'shift',
+                '${n['name']}',
+                Icons.local_gas_station,
+                fuelColor(n['fuel']),
+                () => closeShift(n),
+                'العداد ${fmt(n['last_reading'])} - السعر ${fmt(n['price'])}'),
+          action('daily', 'الوردية اليومية', Icons.today, Colors.indigo,
+              dailyShift),
+          action('jard', 'جرد الوردية', Icons.fact_check, Colors.purple,
+              () => voucher(jard: true)),
+          action('buyfx', 'شراء العملات', Icons.currency_exchange, Colors.teal,
+              buyCurrency),
+          action('edit', 'تعديل الورديات', Icons.edit, Colors.brown,
+              () => message(StateError('اضغط الوردية في السجل لتعديلها، ومطولاً لإلغائها'))),
+          for (final r in log)
+            Card(
+                child: ListTile(
+                    title: Text('${r['worker']} - ${r['nozzle']}'),
+                    subtitle: Text('${r['created_at']}'.substring(0, 10)),
+                    trailing: Text(fmt(r['total'])),
+                    onTap: () => coverShift(r),
+                    onLongPress: () {
+                      if (!deny('edit')) cancelShift(r);
+                    })),
+        ];
+      case 2:
+        final stock = can('stock')
+            ? await db
+                .query('stock', where: 'station_id = ?', whereArgs: [sid])
+            : <Map<String, Object?>>[];
+        return [
+          title,
+          action('invoice', 'فاتورة جديدة', Icons.receipt_long, Colors.blue,
+              addInvoice),
+          action('stock', 'كشف مخزون المحطة', Icons.oil_barrel, Colors.orange,
+              () => statementForm('stock:$sid')),
+          for (final r in stock)
+            action('stock', '${r['fuel']}', Icons.oil_barrel,
+                fuelColor(r['fuel']), () {}, '${fmt(r['qty'])} لتر'),
+        ];
+      case 3:
+        final balance = can('cash')
+            ? await one('SELECT balance x FROM cashboxes WHERE id = ?', [sid])
+            : 0;
+        return [
+          title,
+          action('cash', 'صندوق المحطة', Icons.account_balance, brand,
+              () => statementForm('box:$sid'), fmt(balance)),
+          action('receipt', 'سند قبض', Icons.south_west, Colors.green,
+              () => cashAction('سند قبض')),
+          action('payment', 'سند صرف', Icons.north_east, Colors.deepOrange,
+              () => cashAction('سند صرف')),
+          action('expense', 'مصروف', Icons.money_off, Colors.red,
+              () => cashAction('مصروف')),
+        ];
+      default:
+        final list = await people('عميل');
+        return [
+          title,
+          action('statement', 'كشف حساب', Icons.description, Colors.teal,
+              statementForm),
+          action('statement', 'كشف مجموعة المحطة', Icons.groups, Colors.indigo,
+              () => showGroup(sid)),
+          for (final r in list)
+            action('statement', '${r['name']}', Icons.person, brand,
+                () => statementForm('party:${r['id']}'), fmt(r['balance'])),
+        ];
+    }
+  }
+
+  Future<void> setSetting(String k, String v) async {
+    await db.rawInsert(
+        'INSERT OR REPLACE INTO settings VALUES(?, ?)', [k, v]);
+    cfg[k] = v;
+  }
+
+  Future<void> setSession(String id) async {
+    await setSetting('session', id);
+    await loadSession();
+    if (!mounted) return;
+    setState(() {
+      if (user != null) station = '${user!['station_id']}';
+      tab = user == null ? 0 : 1;
+    });
+  }
+
+  Future<void> switchUser() async {
+    if ((cfg['admin_pin'] ?? '').isEmpty) {
+      message(StateError('عيّن رمز المدير أولاً من الإعدادات والصلاحيات'));
+      return;
+    }
+    final users = await db.query('users', where: 'active = 1');
+    if (users.isEmpty) {
+      message(StateError('أضف عاملاً أولاً'));
+      return;
+    }
+    await form('تبديل إلى عامل', [
+      Field('id', 'العامل',
+          options: {for (final u in users) '${u['id']}': '${u['name']}'}),
+    ], (v) async {
+      final u = users.firstWhere((u) => '${u['id']}' == v['id']);
+      final pin = '${u['pin'] ?? ''}';
+      if (pin.isNotEmpty && await ask('رمز ${u['name']}', '') != pin) {
+        throw StateError('الرمز غير صحيح');
+      }
+      await setSession(v['id']!);
+    });
+  }
+
+  Future<void> accountMenu() async {
+    if (user != null) {
+      final pin = await ask('رمز المدير', '');
+      if (pin == null) return;
+      if (pin != cfg['admin_pin']) {
+        message(StateError('الرمز غير صحيح'));
+        return;
+      }
+      await setSession('');
+      return;
+    }
+    final choice = await showDialog<int>(
+        context: context,
+        builder: (c) => SimpleDialog(children: [
+              SimpleDialogOption(
+                  onPressed: () => Navigator.pop(c, 1),
+                  child: const Text('الإعدادات والصلاحيات')),
+              SimpleDialogOption(
+                  onPressed: () => Navigator.pop(c, 2),
+                  child: const Text('قفل / تبديل المستخدم')),
+            ]));
+    if (choice == 1) await permissions();
+    if (choice == 2) await switchUser();
+  }
+
+  Future<void> userForm(Map<String, Object?>? u) async {
+    var name = '${u?['name'] ?? ''}', phone = '${u?['phone'] ?? ''}';
+    var pin = '${u?['pin'] ?? ''}', sid = '${u?['station_id'] ?? 's1'}';
+    var active = (u?['active'] ?? 1) == 1;
+    final perms = '${u?['perms'] ?? 'shift,daily,statement'}'.split(',').toSet();
+    Widget text(String label, String value, void Function(String) changed) =>
+        TextFormField(
+            initialValue: value,
+            decoration: InputDecoration(labelText: label),
+            onChanged: changed);
+    await showDialog<void>(
+        context: context,
+        builder: (c) => StatefulBuilder(
+            builder: (c, redraw) => AlertDialog(
+                  title: Text(u == null ? 'عامل جديد' : 'صلاحيات العامل'),
+                  content: SizedBox(
+                      width: double.maxFinite,
+                      child: SingleChildScrollView(
+                          child: Column(children: [
+                        text('اسم العامل', name, (v) => name = v),
+                        text('جوال واتساب', phone, (v) => phone = v),
+                        text('رمز الدخول (اختياري)', pin, (v) => pin = v),
+                        DropdownButtonFormField<String>(
+                            initialValue: sid,
+                            decoration: const InputDecoration(
+                                labelText: 'المحطة المعيّنة'),
+                            items: [
+                              for (var i = 1; i <= 4; i++)
+                                DropdownMenuItem(
+                                    value: 's$i', child: Text(place('s$i')))
+                            ],
+                            onChanged: (v) => sid = v!),
+                        SwitchListTile(
+                            title: const Text('الحساب نشط'),
+                            value: active,
+                            onChanged: (v) => redraw(() => active = v)),
+                        const Divider(),
+                        for (final e in screens.entries)
+                          SwitchListTile(
+                              dense: true,
+                              title: Text(e.value),
+                              value: perms.contains(e.key),
+                              onChanged: (v) => redraw(() => v
+                                  ? perms.add(e.key)
+                                  : perms.remove(e.key))),
+                      ]))),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(c),
+                        child: const Text('إلغاء')),
+                    FilledButton(
+                        onPressed: () async {
+                          if (name.trim().isEmpty) {
+                            message(StateError('أدخل اسم العامل'));
+                            return;
+                          }
+                          final row = {
+                            'name': name.trim(),
+                            'phone': phone.trim(),
+                            'pin': pin.trim(),
+                            'station_id': sid,
+                            'active': active ? 1 : 0,
+                            'perms': perms.where(screens.containsKey).join(',')
+                          };
+                          if (u == null) {
+                            await db.insert('users', row);
+                          } else {
+                            await db.update('users', row,
+                                where: 'id = ?', whereArgs: [u['id']]);
+                          }
+                          if (c.mounted) Navigator.pop(c);
+                        },
+                        child: const Text('حفظ')),
+                  ],
+                )));
+  }
+
+  String rulesFor(Map<String, Object?> u) {
+    final perms = '${u['perms']}'.split(',');
+    return 'مرحباً ${u['name']}\nمحطتك: ${place('${u['station_id']}')}\nصلاحياتك: ${[
+      for (final e in screens.entries)
+        if (perms.contains(e.key)) e.value
+    ].join('، ')}\n${cfg['rules'] ?? defaultRules}';
+  }
+
+  Future<void> sendTo(Map<String, Object?> u, String text, bool link) async {
+    if (!link) {
+      await SharePlus.instance.share(ShareParams(text: text));
+      return;
+    }
+    var phone = '${u['phone']}'.replaceAll(RegExp(r'\D'), '');
+    if (phone.length == 9 && phone.startsWith('7')) phone = '967$phone';
+    await Clipboard.setData(ClipboardData(
+        text: 'https://wa.me/$phone?text=${Uri.encodeComponent(text)}'));
+    message(StateError('نُسخ رابط واتساب، الصقه في المتصفح'));
+  }
+
+  Future<void> permissions() async {
+    if (deny('admin')) return;
+    var users = await db.query('users', orderBy: 'name');
+    var pin = cfg['admin_pin'] ?? '',
+        url = cfg['apk_url'] ?? '',
+        rules = cfg['rules'] ?? defaultRules;
+    if (!mounted) return;
+    Widget text(String label, String value, void Function(String) changed,
+            [int lines = 1]) =>
+        TextFormField(
+            initialValue: value,
+            maxLines: lines,
+            decoration: InputDecoration(labelText: label),
+            onChanged: changed);
+    await Navigator.push(
+        context,
+        MaterialPageRoute<void>(
+            builder: (page) => StatefulBuilder(
+                builder: (page, redraw) => Scaffold(
+                      appBar:
+                          AppBar(title: const Text('الإعدادات والصلاحيات')),
+                      body: SingleChildScrollView(
+                          padding: const EdgeInsets.all(12),
+                          child: Column(children: [
+                            text('رمز المدير (PIN)', pin, (v) => pin = v),
+                            text('رابط التحميل المعتمد', url, (v) => url = v),
+                            text('نص قاعدة التشغيل', rules, (v) => rules = v, 4),
+                            FilledButton(
+                                onPressed: () async {
+                                  await setSetting('admin_pin', pin.trim());
+                                  await setSetting('apk_url', url.trim());
+                                  await setSetting('rules', rules.trim());
+                                  redraw(() {});
+                                  message(StateError('تم الحفظ'));
+                                },
+                                child: const Text('حفظ الإعدادات')),
+                            const Divider(),
+                            for (final u in users)
+                              Card(
+                                  child: Column(children: [
+                                ListTile(
+                                    title: Text('${u['name']}'),
+                                    subtitle: Text(
+                                        '${place('${u['station_id']}')} - ${u['phone']}${u['active'] == 1 ? '' : ' - موقوف'}'),
+                                    trailing: const Icon(Icons.tune),
+                                    onTap: () async {
+                                      await userForm(u);
+                                      users = await db.query('users',
+                                          orderBy: 'name');
+                                      redraw(() {});
+                                    }),
+                                Wrap(children: [
+                                  for (final m in [
+                                    (
+                                      'رابط التحميل',
+                                      'رابط تحميل التطبيق:\n$url\nلا تشاركه مع أحد.'
+                                    ),
+                                    ('قاعدة التشغيل', rulesFor(u))
+                                  ]) ...[
+                                    TextButton.icon(
+                                        onPressed: () =>
+                                            sendTo(u, m.$2, false),
+                                        icon: const Icon(Icons.share, size: 16),
+                                        label: Text(m.$1)),
+                                    IconButton(
+                                        onPressed: () => sendTo(u, m.$2, true),
+                                        icon: const Icon(Icons.link)),
+                                  ]
+                                ]),
+                              ])),
+                            FilledButton.tonal(
+                                onPressed: () async {
+                                  await userForm(null);
+                                  users = await db.query('users',
+                                      orderBy: 'name');
+                                  redraw(() {});
+                                },
+                                child: const Text('إضافة عامل')),
+                          ])),
+                    ))));
+  }
+
   Future<List<Widget>> content() async {
+    if (user != null) return workerContent();
     Widget row(String title, String sub, [String? end, VoidCallback? tap,
             VoidCallback? hold]) =>
         Card(
@@ -3067,7 +3541,11 @@ class _HomeState extends State<Home> {
           title: const Text('حسابات المحطات'),
           actions: [
             IconButton(
-                onPressed: settings, icon: const Icon(Icons.settings)),
+                onPressed: () => user == null ? settings() : locked(),
+                icon: Icon(user == null ? Icons.settings : Icons.lock)),
+            IconButton(
+                onPressed: accountMenu,
+                icon: const Icon(Icons.manage_accounts)),
             DropdownButton<String>(
               value: station,
               dropdownColor: brand,
@@ -3076,7 +3554,11 @@ class _HomeState extends State<Home> {
                 for (var i = 1; i <= 4; i++)
                   DropdownMenuItem(value: 's$i', child: Text(place('s$i')))
               ],
-              onChanged: (v) => setState(() => station = v!),
+              onChanged: user == null
+                  ? (v) => setState(() => station = v!)
+                  : null,
+              disabledHint: Text(place(station),
+                  style: const TextStyle(color: Colors.white)),
             ),
             const SizedBox(width: 12),
           ],
@@ -3093,17 +3575,21 @@ class _HomeState extends State<Home> {
         ),
         bottomNavigationBar: NavigationBar(
           selectedIndex: tab,
-          onDestinationSelected: (i) => setState(() => tab = i),
-          destinations: const [
-            NavigationDestination(
-                icon: Icon(Icons.dashboard), label: 'الرئيسية'),
-            NavigationDestination(
-                icon: Icon(Icons.local_gas_station), label: 'الوردية'),
-            NavigationDestination(
-                icon: Icon(Icons.receipt_long), label: 'المخزون'),
-            NavigationDestination(
-                icon: Icon(Icons.account_balance_wallet), label: 'الصناديق'),
-            NavigationDestination(icon: Icon(Icons.folder), label: 'الحسابات'),
+          onDestinationSelected: (i) =>
+              tabOpen(i) ? setState(() => tab = i) : locked(),
+          destinations: [
+            for (final (i, d) in const [
+              (Icons.dashboard, 'الرئيسية'),
+              (Icons.local_gas_station, 'الوردية'),
+              (Icons.receipt_long, 'المخزون'),
+              (Icons.account_balance_wallet, 'الصناديق'),
+              (Icons.folder, 'الحسابات')
+            ].indexed)
+              NavigationDestination(
+                  icon: Opacity(
+                      opacity: tabOpen(i) ? 1 : .35,
+                      child: Icon(tabOpen(i) ? d.$1 : Icons.lock)),
+                  label: d.$2),
           ],
         ),
       );
