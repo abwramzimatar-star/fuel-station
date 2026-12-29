@@ -151,6 +151,9 @@ Future<Map<String, num>> trialBalance() async {
   }
   for (final r in await db.query('shifts')) {
     add('المبيعات', -(r['total'] as num));
+    for (final (k, v) in debtsOf(r['debts'])) {
+      if (!k.startsWith('party:')) add(k, v);
+    }
     if (r['actual'] != null) {
       add('فروقات الصندوق',
           (r['total'] as num) - (r['credit'] as num) - (r['actual'] as num));
@@ -185,6 +188,7 @@ Future<void> shareReport(String title, List<String> headers,
     final doc = pw.Document();
     doc.addPage(pw.MultiPage(
       maxPages: 500,
+      pageFormat: PdfPageFormat.a4,
       theme: pw.ThemeData.withFont(base: font, bold: font),
       textDirection: pw.TextDirection.rtl,
       build: (c) => [
@@ -208,9 +212,9 @@ Future<void> shareReport(String title, List<String> headers,
     for (final r in [headers, ...rows]) {
       sheet.appendRow([
         for (final x in r)
-          double.tryParse(x) == null
+          double.tryParse(x.replaceAll(',', '')) == null
               ? xl.TextCellValue(x)
-              : xl.DoubleCellValue(double.parse(x))
+              : xl.DoubleCellValue(double.parse(x.replaceAll(',', '')))
       ]);
     }
     bytes = Uint8List.fromList(book.encode()!);
@@ -274,7 +278,11 @@ const reports = [
   'الفواتير',
   'المخزون',
   'حركة الصناديق',
-  'العملاء والموردون'
+  'العملاء والموردون',
+  'العملاء',
+  'الموردون',
+  'مجموعات الحسابات',
+  'حركة المخزون'
 ];
 
 Future<void> upgrade(Database d, int from, int to) async {
@@ -305,17 +313,19 @@ Future<void> main() async {
 
 Future<void> openDb() async {
   db = await openDatabase(p.join(await getDatabasesPath(), 'fuel_v2.db'),
-      version: 6, onUpgrade: (d, f, t) async {
+      version: 7, onUpgrade: (d, f, t) async {
     await upgrade(d, f, t);
     if (f < 4) await upgrade4(d);
     if (f < 5) await upgrade5(d);
-    await upgrade6(d);
+    if (f < 6) await upgrade6(d);
+    await upgrade7(d);
   }, onCreate: (d, v) async {
     await createDb(d, v);
     await upgrade(d, 1, v);
     await upgrade4(d);
     await upgrade5(d);
     await upgrade6(d);
+    await upgrade7(d);
   });
   for (final r in await db.query('settings')) {
     cfg['${r['k']}'] = '${r['v']}';
@@ -391,8 +401,59 @@ Future<void> createDb(Database d, int v) async {
   }
 }
 
-String now() => DateTime.now().toIso8601String();
-String fmt(Object? v) => ((v ?? 0) as num).toStringAsFixed(2);
+String? txDate;
+String now() {
+  final n = DateTime.now().toIso8601String();
+  return txDate == null ? n : '$txDate${n.substring(10)}';
+}
+
+Future<void> upgrade7(Database d) async {
+  for (final c in [
+    'invoices ADD COLUMN doc TEXT',
+    'shifts ADD COLUMN doc TEXT',
+    'shifts ADD COLUMN log TEXT',
+    'parties ADD COLUMN note TEXT'
+  ]) {
+    await d.execute('ALTER TABLE $c');
+  }
+}
+
+// يطبّق التاريخ ورقم المستند على كل ما تنشئه العملية
+Future<void> stamped(
+    Map<String, String> meta, Future<void> Function() save) async {
+  const tables = {
+    'cash_movements': 'note',
+    'journal': 'note',
+    'stock_moves': 'note',
+    'invoices': 'doc',
+    'shifts': 'doc'
+  };
+  final last = <String, Object?>{};
+  for (final t in tables.keys) {
+    last[t] =
+        (await db.rawQuery('SELECT IFNULL(MAX(id), 0) x FROM $t')).first['x'];
+  }
+  txDate = meta['date'];
+  try {
+    await save();
+  } finally {
+    txDate = null;
+  }
+  final doc = (meta['doc'] ?? '').trim();
+  if (doc.isEmpty) return;
+  for (final e in tables.entries) {
+    final value =
+        e.value == 'note' ? "IFNULL(note, '') || ' - مستند ' || ?" : '?';
+    await db.rawUpdate('UPDATE ${e.key} SET ${e.value} = $value WHERE id > ?',
+        [doc, last[e.key]]);
+  }
+}
+String fmt(Object? v) {
+  final p = ((v ?? 0) as num).toStringAsFixed(2).split('.');
+  final whole =
+      p[0].replaceAllMapped(RegExp(r'\B(?=(\d{3})+$)'), (_) => ',');
+  return '$whole.${p[1]}';
+}
 
 double number(String? s) {
   var t = (s ?? '').trim().replaceAll('٫', '.').replaceAll(RegExp('[,٬]'), '');
@@ -468,8 +529,58 @@ class _HomeState extends State<Home> {
   String station = 's1';
   int tab = 0;
 
-  void message(Object e) => ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-      content: Text(e is StateError ? e.message : 'تعذر الحفظ: $e')));
+  void message(Object e) {
+    showDialog<void>(
+        context: context,
+        builder: (c) => AlertDialog(
+              icon: const Icon(Icons.warning_amber,
+                  size: 40, color: Colors.orange),
+              content: Text(e is StateError ? e.message : 'تعذر الحفظ: $e',
+                  textAlign: TextAlign.center),
+              actions: [
+                FilledButton(
+                    onPressed: () => Navigator.pop(c),
+                    child: const Text('حسناً'))
+              ],
+            ));
+  }
+
+  Future<bool> confirm(String question) async =>
+      await showDialog<bool>(
+          context: context,
+          builder: (c) => AlertDialog(content: Text(question), actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(c, false),
+                    child: const Text('لا')),
+                FilledButton(
+                    onPressed: () => Navigator.pop(c, true),
+                    child: const Text('موافق'))
+              ])) ??
+      false;
+
+  Map<String, String> newMeta() =>
+      {'date': DateTime.now().toIso8601String().substring(0, 10), 'doc': ''};
+
+  Widget docFields(Map<String, String> meta) => StatefulBuilder(
+      key: const ValueKey('meta'),
+      builder: (c, redraw) => Column(children: [
+            ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.calendar_month),
+                title: Text('التاريخ ${meta['date']}'),
+                onTap: () async {
+                  final d = await showDatePicker(
+                      context: c,
+                      initialDate: DateTime.parse(meta['date']!),
+                      firstDate: DateTime(2020),
+                      lastDate: DateTime(2100));
+                  if (d != null) {
+                    redraw(() =>
+                        meta['date'] = d.toIso8601String().substring(0, 10));
+                  }
+                }),
+            input('رقم المستند', (v) => meta['doc'] = v, digits: false),
+          ]));
 
   Future<void> form(String title, List<Field> fields,
       Future<void> Function(Map<String, String>) save) async {
@@ -480,12 +591,15 @@ class _HomeState extends State<Home> {
             : f.options!.keys.first
     };
     var busy = false;
+    final meta = newMeta();
+    final dated = fields.any((f) => f.key == 'amount' || f.key == 'qty');
     await showDialog(
       context: context,
       builder: (c) => AlertDialog(
         title: Text(title),
         content: SingleChildScrollView(
           child: Column(mainAxisSize: MainAxisSize.min, children: [
+            if (dated) docFields(meta),
             for (final f in fields)
               f.options != null
                   ? DropdownButtonFormField<String>(
@@ -517,7 +631,9 @@ class _HomeState extends State<Home> {
                 busy = true;
                 try {
                   warning = null;
-                  await save(values);
+                  dated
+                      ? await stamped(meta, () => save(values))
+                      : await save(values);
                   if (c.mounted) Navigator.pop(c);
                   if (mounted) {
                     setState(() {});
@@ -574,6 +690,7 @@ class _HomeState extends State<Home> {
   Future<void> sheet(String title, List<Widget> Function(StateSetter) body,
       Future<void> Function() save) async {
     var busy = false;
+    final meta = newMeta();
     await showDialog(
         context: context,
         builder: (c) => StatefulBuilder(
@@ -584,7 +701,7 @@ class _HomeState extends State<Home> {
                       child: SingleChildScrollView(
                           child: Column(
                               mainAxisSize: MainAxisSize.min,
-                              children: body(redraw)))),
+                              children: [docFields(meta), ...body(redraw)]))),
                   actions: [
                     TextButton(
                         onPressed: () => Navigator.pop(c),
@@ -595,7 +712,7 @@ class _HomeState extends State<Home> {
                           busy = true;
                           warning = null;
                           try {
-                            await save();
+                            await stamped(meta, save);
                             if (c.mounted) Navigator.pop(c);
                             if (mounted) {
                               setState(() {});
@@ -616,6 +733,7 @@ class _HomeState extends State<Home> {
   Widget input(String label, void Function(String) changed,
           {bool digits = true}) =>
       TextFormField(
+          key: ValueKey(label),
           keyboardType: digits
               ? const TextInputType.numberWithOptions(decimal: true)
               : TextInputType.text,
@@ -631,7 +749,7 @@ class _HomeState extends State<Home> {
                 initialValue: l.acc,
                 isExpanded: true,
                 decoration: InputDecoration(
-                    labelText: sides ? 'الحساب' : 'العميل'),
+                    labelText: 'الحساب'),
                 items: [
                   for (final a in acc.entries)
                     DropdownMenuItem(value: a.key, child: Text(a.value))
@@ -671,16 +789,66 @@ class _HomeState extends State<Home> {
         'party:${r['id']}': '${r['name']}'
     };
     final sid = station;
+    final workers = [
+      for (final r in await db.rawQuery('SELECT DISTINCT worker FROM shifts'))
+        '${r['worker']}'
+    ];
+    final stock = await db.query('stock',
+        where: 'station_id = ? AND fuel = ?', whereArgs: [sid, n['fuel']]);
+    final have = stock.isEmpty ? 0 : stock.first['qty'] as num;
+    var rate = '$price';
     var curr = '', worker = '', cash = '';
     final debts = <Line>[];
-    double total() => val(curr) > prev ? (val(curr) - prev) * price : 0;
+    double total() => val(curr) > prev ? (val(curr) - prev) * val(rate) : 0;
     double credit() => debts.fold(0.0, (a, l) => a + val(l.text));
     await sheet('${n['name']} - السابقة ${fmt(prev)}', (redraw) {
       final due = total() - credit();
       final diff = val(cash) - due;
       return [
-        input('اسم العامل', (v) => worker = v, digits: false),
+        Container(
+            key: const ValueKey('stock'),
+            width: double.infinity,
+            padding: const EdgeInsets.all(8),
+            color: (val(curr) - prev > have ? Colors.red : Colors.green)
+                .withAlpha(40),
+            child: Text(val(curr) - prev > have
+                ? 'المخزون لا يكفي، المتوفر ${fmt(have)} لتر'
+                : 'المتوفر في الخزان ${fmt(have)} لتر')),
+        Autocomplete<String>(
+            key: const ValueKey('worker'),
+            optionsBuilder: (e) => e.text.isEmpty
+                ? const <String>[]
+                : workers.where((w) => w.startsWith(e.text.trim())),
+            onSelected: (w) => worker = w,
+            fieldViewBuilder: (c, text, focus, submit) => TextField(
+                controller: text,
+                focusNode: focus,
+                decoration: const InputDecoration(labelText: 'اسم العامل'),
+                onChanged: (v) => worker = v)),
         input('القراءة الحالية', (v) => redraw(() => curr = v)),
+        Padding(
+            key: const ValueKey('liters'),
+            padding: const EdgeInsets.only(top: 8),
+            child: Row(children: [
+              Expanded(
+                  child: InputDecorator(
+                      decoration: const InputDecoration(
+                          labelText: 'عدد اللترات',
+                          border: OutlineInputBorder()),
+                      child: Text(
+                          fmt(val(curr) > prev ? val(curr) - prev : 0)))),
+              const SizedBox(width: 8),
+              SizedBox(
+                  width: 100,
+                  child: TextFormField(
+                      initialValue: rate,
+                      keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true),
+                      decoration: const InputDecoration(
+                          labelText: 'سعر الوردية',
+                          border: OutlineInputBorder()),
+                      onChanged: (v) => redraw(() => rate = v))),
+            ])),
         const SizedBox(height: 12),
         const Text('البيع الآجل (ديون العملاء)'),
         ...lineRows(debts, customers, redraw, false),
@@ -711,6 +879,7 @@ class _HomeState extends State<Home> {
       final reading = number(curr);
       if (reading <= prev) throw StateError('القراءة يجب أن تتجاوز السابقة');
       final actual = number(cash);
+      if (val(rate) <= 0) throw StateError('أدخل سعر اللتر');
       if (debts.any((l) => l.acc == null || val(l.text) <= 0)) {
         throw StateError('أكمل اسم العميل ومبلغ كل دين');
       }
@@ -740,7 +909,7 @@ class _HomeState extends State<Home> {
           'worker': worker.trim(),
           'prev': prev,
           'curr': reading,
-          'price': price,
+          'price': val(rate),
           'total': total(),
           'credit': credit(),
           'actual': actual,
@@ -754,6 +923,56 @@ class _HomeState extends State<Home> {
             ? 'يوجد عجز في الصندوق ${fmt(-diff)}'
             : 'يوجد فائض في الصندوق ${fmt(diff)}';
       }
+    });
+  }
+
+  Future<void> coverShift(Map<String, Object?> r) async {
+    if (r['actual'] == null) return;
+    final all = {
+      for (final a in ['المصروفات', 'الرواتب', 'الإيجار']) a: a,
+      for (final a in await db.query('accounts', where: "kind = 'مصروف'"))
+        '${a['name']}': '${a['name']}',
+      for (final p in await db.query('parties', where: "kind = 'عميل'"))
+        'party:${p['id']}': '${p['name']}'
+    };
+    final lines = [Line()];
+    var note = '';
+    final diff = (r['actual'] as num) -
+        ((r['total'] as num) - (r['credit'] as num));
+    await sheet(
+        'تعديل وردية ${r['worker']}',
+        (redraw) => [
+              Text(diff < 0
+                  ? 'العجز الحالي ${fmt(-diff)}'
+                  : 'الفائض الحالي ${fmt(diff)}'),
+              ...lineRows(lines, all, redraw, false),
+              TextButton(
+                  onPressed: () => redraw(() => lines.add(Line())),
+                  child: const Text('إضافة دين أو مصروف')),
+              input('سبب التعديل', (v) => note = v, digits: false),
+            ], () async {
+      if (note.trim().isEmpty ||
+          lines.isEmpty ||
+          lines.any((l) => l.acc == null || val(l.text) <= 0)) {
+        throw StateError('أكمل الحساب والمبلغ وسبب التعديل');
+      }
+      final sum = lines.fold(0.0, (a, l) => a + val(l.text));
+      if ((r['credit'] as num) + sum > (r['total'] as num) + 0.001) {
+        throw StateError('المجموع أكبر من قيمة مبيعات الوردية');
+      }
+      await db.transaction((t) async {
+        for (final l in lines) {
+          await side(t, l.acc!, val(l.text));
+        }
+        await t.rawUpdate(
+            "UPDATE shifts SET credit = credit + ?, debts = IFNULL(debts, '') || ?, log = IFNULL(log, '') || ? WHERE id = ?",
+            [
+              sum,
+              lines.map((l) => ';${l.acc}=${val(l.text)}').join(),
+              '\nتعديل ${now().substring(0, 10)}: ${fmt(sum)} ${note.trim()}',
+              r['id']
+            ]);
+      });
     });
   }
 
@@ -805,7 +1024,7 @@ class _HomeState extends State<Home> {
 
   // الفواتير
   Future<void> addInvoice() async {
-    final parties = await db.query('parties');
+    final parties = [...await db.query('parties')];
     final boxes = await options('cashboxes',
         where: "station_id = '$station' OR station_id IS NULL");
     final sid = station;
@@ -815,6 +1034,8 @@ class _HomeState extends State<Home> {
         '': 'نقدي',
         for (final r in parties) '${r['id']}': '${r['name']} (${r['kind']})'
       }),
+      Field('newName', 'أو اسم عميل/مورد جديد'),
+      Field('phone', 'جوال أو ملاحظة للجديد'),
       Field('loc', 'المخزن', options: places(), initial: sid),
       Field('fuel', 'الوقود', options: {for (final f in fuels) f: f}),
       Field('qty', 'الكمية باللتر', numeric: true),
@@ -831,6 +1052,28 @@ class _HomeState extends State<Home> {
       final paid = number(v['paid']);
       if (paid > total + 0.001) throw StateError('المدفوع أكبر من الإجمالي');
       final rest = total - paid;
+      final added = (v['newName'] ?? '').trim();
+      if (added.isNotEmpty) {
+        final kind = buying ? 'مورد' : 'عميل';
+        final found =
+            await db.query('parties', where: 'name = ?', whereArgs: [added]);
+        if (found.isNotEmpty) {
+          v['party'] = '${found.first['id']}';
+        } else {
+          if (!await confirm(
+              '$kind جديد: $added\nهل توافق على إضافته إلى الدليل؟')) {
+            throw StateError('لم تتم الإضافة');
+          }
+          final id = await db.insert('parties', {
+            'name': added,
+            'kind': kind,
+            'grp': sid,
+            'note': v['phone']
+          });
+          v['party'] = '$id';
+          parties.add({'id': id, 'name': added, 'kind': kind});
+        }
+      }
       var partyName = 'نقدي';
       if (v['party']!.isNotEmpty) {
         final party =
@@ -879,12 +1122,12 @@ class _HomeState extends State<Home> {
     final boxes = await options('cashboxes');
     final parties = await db.query('parties');
     final sid = station;
-    if (kind == 'سند' && parties.isEmpty) {
+    if (kind.startsWith('سند') && parties.isEmpty) {
       message(StateError('أضف عميلاً أو مورداً أولاً'));
       return;
     }
     await form(kind, [
-      if (kind == 'سند')
+      if (kind.startsWith('سند'))
         Field('party', 'الطرف', options: {
           for (final r in parties)
             '${r['id']}':
@@ -922,21 +1165,13 @@ class _HomeState extends State<Home> {
         } else {
           final party =
               parties.firstWhere((r) => '${r['id']}' == v['party']);
-          final customer = party['kind'] == 'عميل';
-          await moveCash(
-              t,
-              customer ? null : box,
-              customer ? box : null,
-              amount,
-              customer ? 'سند قبض' : 'سند صرف',
-              '${party['name']} $note',
-              sid);
+          final receipt = kind == 'سند قبض';
+          await moveCash(t, receipt ? null : box, receipt ? box : null, amount,
+              kind, '${party['name']} $note', sid);
           await t.rawUpdate(
               'UPDATE cash_movements SET party_id = ? WHERE id = (SELECT MAX(id) FROM cash_movements)',
               [v['party']]);
-          await t.rawUpdate(
-              'UPDATE parties SET balance = balance - ? WHERE id = ?',
-              [amount, v['party']]);
+          await side(t, 'party:${v['party']}', receipt ? -amount : amount);
         }
       });
     });
@@ -1167,6 +1402,16 @@ class _HomeState extends State<Home> {
         ),
       );
 
+  Future<num> shiftExpenses() async {
+    num sum = 0;
+    for (final r in await db.query('shifts')) {
+      for (final (k, v) in debtsOf(r['debts'])) {
+        if (!k.startsWith('party:')) sum += v;
+      }
+    }
+    return sum;
+  }
+
   Future<Map<String, num>> figures() async {
     Future<num> one(String sql) async =>
         ((await db.rawQuery(sql)).first['x'] ?? 0) as num;
@@ -1195,7 +1440,7 @@ class _HomeState extends State<Home> {
     return {
       'sales': sales,
       'cogs': cogs,
-      'expenses': expenses,
+      'expenses': expenses + await shiftExpenses(),
       'value': value,
       'due': due
     };
@@ -1256,12 +1501,98 @@ class _HomeState extends State<Home> {
         };
         return table(
             'cash_movements',
-            ['التاريخ', 'النوع', 'البيان', 'من', 'إلى', 'المبلغ'],
-            (r) => [day(r), '${r['type']}', '${r['note'] ?? ''}', names[r['from_cashbox_id']] ?? '-', names[r['to_cashbox_id']] ?? '-', fmt(r['amount'])]);
+            ['التاريخ', 'الحركة', 'النوع', 'البيان', 'من', 'إلى', 'المبلغ'],
+            (r) => [day(r), r['from_cashbox_id'] == null ? 'وارد' : r['to_cashbox_id'] == null ? 'منصرف' : 'تحويل', '${r['type']}', '${r['note'] ?? ''}', names[r['from_cashbox_id']] ?? '-', names[r['to_cashbox_id']] ?? '-', fmt(r['amount'])]);
+      case 'العملاء':
+      case 'الموردون':
+      case 'مجموعات الحسابات':
+        final list = await db.query('parties', orderBy: 'grp, name');
+        final kind = name == 'العملاء' ? 'عميل' : name == 'الموردون' ? 'مورد' : null;
+        return (
+          ['المجموعة', 'الاسم', 'النوع', 'الرصيد'],
+          [
+            for (final r in list)
+              if (kind == null || r['kind'] == kind)
+                [groupName(r['grp']), '${r['name']}', '${r['kind']}', fmt(r['balance'])]
+          ]
+        );
+      case 'حركة المخزون':
+        final rows = <List<String>>[];
+        void put(Map<String, Object?> r, String move, String text, Object? loc, Object? qty) =>
+            rows.add([day(r), move, text, place('$loc'), '${r['fuel']}', fmt(qty)]);
+        for (final r in await db.query('stock_moves')) {
+          final q = r['qty'] as num;
+          final type = '${r['type']}';
+          put(
+              r,
+              type == 'تحويل مخزني' ? 'تحويل' : type == 'توريد مخزني' ? 'وارد' : q >= 0 ? 'تسوية فائض' : 'تسوية عجز',
+              '$type ${type == 'تحويل مخزني' ? 'إلى ${place('${r['to_loc']}')}' : ''} ${r['note'] ?? ''}',
+              r['from_loc'],
+              q.abs());
+        }
+        for (final r in await db.query('invoices')) {
+          put(r, r['type'] == 'شراء' || r['type'] == 'مرتجع بيع' ? 'وارد' : 'منصرف', 'فاتورة ${r['type']} ${r['party']}', r['loc'], r['qty']);
+        }
+        for (final r in await db.query('shifts')) {
+          put(r, 'منصرف', 'وردية ${r['worker']}', r['station_id'], (r['curr'] as num) - (r['prev'] as num));
+        }
+        rows.sort((a, b) => b[0].compareTo(a[0]));
+        return (['التاريخ', 'الحركة', 'البيان', 'المخزن', 'الوقود', 'الكمية'], rows);
       default:
         return table('parties', ['الاسم', 'النوع', 'الرصيد'],
             (r) => ['${r['name']}', '${r['kind']}', fmt(r['balance'])]);
     }
+  }
+
+  Future<void> view(String name) async {
+    final (headers, rows) = await report(name);
+    if (!mounted) return;
+    Color tint(List<String> r) {
+      final x = r.join(' ');
+      if (x.contains('فائض')) return Colors.blue;
+      if (x.contains('عجز')) return Colors.orange;
+      if (x.contains('وارد')) return Colors.green;
+      if (x.contains('منصرف')) return Colors.red;
+      return brand;
+    }
+
+    Future<void> send(String format) async {
+      try {
+        await shareReport(name, headers, rows, format);
+      } catch (e) {
+        message(e);
+      }
+    }
+
+    await showDialog<void>(
+        context: context,
+        builder: (c) => AlertDialog(
+              title: Text(name),
+              content: SizedBox(
+                  width: double.maxFinite,
+                  height: MediaQuery.sizeOf(c).height * .6,
+                  child: rows.isEmpty
+                      ? const Text('لا توجد بيانات')
+                      : ListView.builder(
+                          itemCount: rows.length,
+                          itemBuilder: (c, i) => Card(
+                              color: tint(rows[i]).withAlpha(35),
+                              child: Padding(
+                                  padding: const EdgeInsets.all(10),
+                                  child: Text([
+                                    for (var k = 0; k < headers.length; k++)
+                                      '${headers[k]}: ${rows[i][k]}'
+                                  ].join('\n')))))),
+              actions: [
+                TextButton(
+                    onPressed: () => send('pdf'), child: const Text('PDF')),
+                TextButton(
+                    onPressed: () => send('xlsx'), child: const Text('Excel')),
+                TextButton(
+                    onPressed: () => Navigator.pop(c),
+                    child: const Text('إغلاق')),
+              ],
+            ));
   }
 
   Field get formatField => Field('format', 'الصيغة',
@@ -1322,23 +1653,23 @@ class _HomeState extends State<Home> {
       Wrap(children: [
         tile('المتبقي عند العملاء',
             await one("SELECT SUM(balance) x FROM parties WHERE kind = 'عميل'"),
-            Icons.people, const Color(0xFF1565C0)),
+            Icons.people, const Color(0xFF1565C0), () => view('العملاء')),
         tile('المتبقي للموردين',
             await one("SELECT SUM(balance) x FROM parties WHERE kind = 'مورد'"),
-            Icons.local_shipping, const Color(0xFFC62828)),
-        tile('قيمة المخزون', value, Icons.oil_barrel, const Color(0xFFEF6C00)),
+            Icons.local_shipping, const Color(0xFFC62828), () => view('الموردون')),
+        tile('قيمة المخزون', value, Icons.oil_barrel, const Color(0xFFEF6C00),
+            () => view('المخزون')),
         tile('الصناديق والبنوك',
             await one('SELECT SUM(balance) x FROM cashboxes'),
             Icons.account_balance, brand, () => setState(() => tab = 3)),
         tile('مصاريف مستحقة', due, Icons.schedule, const Color(0xFF6A1B9A),
             () => setState(() => tab = 4), null, true),
       ]),
-      head('قائمة الدخل المبسطة (كل المحطات)'),
-      row('صافي المبيعات', '', fmt(sales)),
-      row('تكلفة المبيعات (متوسط الشراء)', '', fmt(cogs)),
-      row('المصروفات', '', fmt(expenses)),
-      row('صافي الربح التقريبي', 'لا يشمل فروقات الجرد والتسويات',
-          fmt(sales - cogs - expenses)),
+      Wrap(children: [
+        tile('قائمة الدخل: صافي الربح', sales - cogs - expenses,
+            Icons.trending_up, const Color(0xFF2E7D32),
+            () => view('قائمة الدخل'), null, true),
+      ]),
     ];
   }
 
@@ -1352,40 +1683,69 @@ class _HomeState extends State<Home> {
           'party:${r['id']}': '${r['kind']}: ${r['name']}',
       };
 
-  Future<void> voucher() async {
+  Future<void> simpleVoucher() async {
     final all = await accounts();
+    await form('سند قيد بسيط', [
+      Field('dr', 'المدين', options: all),
+      Field('cr', 'الدائن', options: all),
+      Field('amount', 'المبلغ', numeric: true),
+      Field('note', 'البيان'),
+    ], (v) => post(v['dr']!, v['cr']!, positive(v, 'amount'), need(v, 'note')));
+  }
+
+  Future<void> voucher({bool jard = false}) async {
+    final all = await accounts();
+    final boxes = {
+      '': 'بدون (قيد يدوي)',
+      for (final b in await db.query('cashboxes'))
+        'box:${b['id']}': '${b['name']}'
+    };
+    var counter = jard ? 'box:$station' : '';
+    var note = jard ? 'ديون وردية ${place(station)}' : '';
     final lines = [Line()];
-    var note = '';
     double sum(bool dr) =>
         lines.where((l) => l.dr == dr).fold(0.0, (a, l) => a + val(l.text));
-    await sheet('قيد متعدد الأطراف', (redraw) {
+    await sheet(jard ? 'جرد الوردية' : 'قيد متعدد الأطراف', (redraw) {
       final diff = sum(true) - sum(false);
       return [
-        input('البيان', (v) => note = v, digits: false),
+        TextFormField(
+            key: const ValueKey('note'),
+            initialValue: note,
+            decoration: const InputDecoration(labelText: 'البيان'),
+            onChanged: (v) => note = v),
+        DropdownButtonFormField<String>(
+            key: const ValueKey('counter'),
+            initialValue: counter,
+            isExpanded: true,
+            decoration:
+                const InputDecoration(labelText: 'اعكس المجموع إلى صندوق'),
+            items: [
+              for (final b in boxes.entries)
+                DropdownMenuItem(value: b.key, child: Text(b.value))
+            ],
+            onChanged: (v) => redraw(() => counter = v!)),
         ...lineRows(lines, all, redraw, true),
-        Wrap(children: [
-          TextButton(
-              onPressed: () => redraw(() => lines.add(Line())),
-              child: const Text('سطر جديد')),
-          if (diff.abs() >= 0.01)
-            TextButton(
-                onPressed: () => redraw(() => lines
-                    .add(Line(dr: diff < 0, text: diff.abs().toString()))),
-                child: const Text('الطرف المقابل بالفرق')),
-        ]),
-        Text(
-            'مدين ${fmt(sum(true))}  |  دائن ${fmt(sum(false))}  |  الفرق ${fmt(diff.abs())}'),
+        TextButton(
+            onPressed: () => redraw(() => lines.add(Line())),
+            child: const Text('سطر جديد')),
+        Text('مدين ${fmt(sum(true))}  |  دائن ${fmt(sum(false))}'),
+        Text(counter.isEmpty
+            ? 'الفرق ${fmt(diff.abs())}'
+            : 'يُعكس إلى الصندوق ${fmt(diff)}'),
       ];
     }, () async {
       if (note.trim().isEmpty) throw StateError('اكتب البيان');
-      if (lines.any((l) => l.acc == null || val(l.text) <= 0)) {
+      if (lines.isEmpty ||
+          lines.any((l) => l.acc == null || val(l.text) <= 0)) {
         throw StateError('أكمل الحساب والمبلغ في كل سطر');
       }
-      if (sum(true) <= 0 || (sum(true) - sum(false)).abs() >= 0.01) {
+      final diff = sum(true) - sum(false);
+      if (counter.isEmpty && diff.abs() >= 0.01) {
         throw StateError('القيد غير متوازن');
       }
       await postLines([
-        for (final l in lines) (l.acc!, l.dr ? val(l.text) : -val(l.text))
+        for (final l in lines) (l.acc!, l.dr ? val(l.text) : -val(l.text)),
+        if (counter.isNotEmpty && diff.abs() >= 0.01) (counter, -diff)
       ], note.trim());
     });
   }
@@ -1426,7 +1786,8 @@ class _HomeState extends State<Home> {
     }
     for (final r in await db.query('invoices')) {
       final type = '${r['type']}';
-      final text = 'فاتورة $type ${r['fuel']} رقم ${r['id']}';
+      final text =
+          'فاتورة $type ${r['fuel']} رقم ${r['id']} ${r['doc'] == null ? '' : '- مستند ${r['doc']}'}';
       final plus = type == 'بيع' || type == 'مرتجع شراء';
       final rest = (r['total'] as num) - (r['paid'] as num);
       if (isParty &&
@@ -1441,7 +1802,8 @@ class _HomeState extends State<Home> {
       }
     }
     for (final r in await db.query('shifts')) {
-      final text = 'وردية ${r['nozzle']} - ${r['worker']}';
+      final text =
+          'وردية ${r['nozzle']} - ${r['worker']} ${r['doc'] == null ? '' : '- مستند ${r['doc']}'}';
       final at = r['created_at'];
       if (key == 'المبيعات') add(at, text, -(r['total'] as num));
       if (key == 'فروقات الصندوق' && r['actual'] != null) {
@@ -1628,7 +1990,7 @@ class _HomeState extends State<Home> {
         final valid = (await test.query('sqlite_master',
                     where: "name = 'cashboxes'"))
                 .isNotEmpty &&
-            await test.getVersion() <= 6;
+            await test.getVersion() <= 7;
         await test.close();
         if (!valid) throw StateError('الملف ليس نسخة صالحة من هذا التطبيق');
         await db.close();
@@ -1704,7 +2066,10 @@ class _HomeState extends State<Home> {
       final nozzles = await mine('nozzles');
       final shifts = await mine('shifts');
       return [
-        Wrap(children: [button('إضافة مسدس', addNozzle)]),
+        Wrap(children: [
+          button('إضافة مسدس', addNozzle),
+          button('جرد الوردية', () => voucher(jard: true)),
+        ]),
         head('اضغط المسدس لإغلاق الوردية، ومطولاً لتعديله'),
         Wrap(children: [
           for (final n in nozzles)
@@ -1716,14 +2081,15 @@ class _HomeState extends State<Home> {
                 () => closeShift(n),
                 () => editNozzle(n)),
         ]),
-        head('سجل الورديات (اضغط مطولاً للإلغاء)'),
+        head('سجل الورديات: اضغط للتعديل، ومطولاً للإلغاء'),
         for (final s in shifts)
           row(
               '${s['worker']} - ${s['nozzle']}',
               '${day(s['created_at'])}\nمن ${fmt(s['prev'])} إلى ${fmt(s['curr'])}، آجل ${fmt(s['credit'])}'
-                  '${s['actual'] == null ? '' : '\nالنقد ${fmt(s['actual'])}، الفرق ${fmt((s['actual'] as num) - (s['total'] as num) + (s['credit'] as num))}'}',
+                  '${s['actual'] == null ? '' : '\nالنقد ${fmt(s['actual'])}، الفرق ${fmt((s['actual'] as num) - (s['total'] as num) + (s['credit'] as num))}'}'
+                  '${s['log'] ?? ''}',
               fmt(s['total']),
-              null,
+              () => coverShift(s),
               () => cancelShift(s)),
       ];
     }
@@ -1754,12 +2120,7 @@ class _HomeState extends State<Home> {
                   fuelColor(f))
           ]),
         ],
-        head('حركة المخازن'),
-        for (final m in moves)
-          row(
-              '${m['type']} ${m['fuel']}',
-              '${day(m['created_at'])}\n${place('${m['from_loc']}')} إلى ${place('${m['to_loc']}')} ${m['note'] ?? ''}',
-              fmt(m['qty'])),
+        Wrap(children: [button('حركة المخزون', () => view('حركة المخزون'))]),
         head('الفواتير: اضغط للإصدار، ومطولاً للإلغاء'),
         for (final i in invoices)
           row(
@@ -1779,7 +2140,8 @@ class _HomeState extends State<Home> {
         Wrap(children: [
           button('إيداع وتحويل', () => cashAction('تحويل')),
           button('مصروف', () => cashAction('مصروف')),
-          button('سند قبض أو صرف', () => cashAction('سند')),
+          button('سند قبض', () => cashAction('سند قبض')),
+          button('سند صرف', () => cashAction('سند صرف')),
           button('رأس مال', () => cashAction('رأس مال')),
           button('جرد الصندوق', () => cashAction('جرد الصندوق')),
           button('صندوق أو بنك جديد', addBox),
@@ -1791,12 +2153,7 @@ class _HomeState extends State<Home> {
                 b['station_id'] == null ? const Color(0xFF4527A0) : brand,
                 () => statementForm('box:${b['id']}'), () => rename(b)),
         ]),
-        head('حركة جميع الصناديق'),
-        for (final m in moves)
-          row(
-              '${m['type']} ${m['note'] ?? ''}',
-              '${day(m['created_at'])}\nمن ${names[m['from_cashbox_id']] ?? '-'} إلى ${names[m['to_cashbox_id']] ?? '-'}',
-              fmt(m['amount'])),
+        Wrap(children: [button('حركة الصناديق', () => view('حركة الصناديق'))]),
       ];
     }
     Future<num> sum(String sql) async =>
@@ -1814,6 +2171,7 @@ class _HomeState extends State<Home> {
     }
     return [
       Wrap(children: [
+        button('سند قيد بسيط', simpleVoucher),
         button('قيد متعدد الأطراف', voucher),
         button('كشف حساب', statementForm),
         button('مصروف مستحق', () => accrued(false)),
@@ -1821,17 +2179,10 @@ class _HomeState extends State<Home> {
         button('حساب جديد', addAccount),
         button('نسخ الميزان إلى Excel', copyTrial),
       ]),
-      ExpansionTile(title: const Text('دليل الحسابات'), children: [
-        for (final a in tree) row(a[2], a[1], a[0])
-      ]),
-      head('ميزان المراجعة (كل المحطات)'),
-      for (final e in trial.entries)
-        row(e.key, e.value > 0 ? 'مدين' : 'دائن', fmt(e.value.abs())),
       Wrap(children: [
-        tile('إجمالي المدين', debit, Icons.south_west, const Color(0xFF00897B)),
-        tile('إجمالي الدائن', credit, Icons.north_east, const Color(0xFF6A1B9A)),
+        for (final r in ['دليل الحسابات', 'ميزان المراجعة', 'مجموعات الحسابات'])
+          button(r, () => view(r)),
       ]),
-      head((debit - credit).abs() < 0.01 ? 'الميزان متوازن' : 'الميزان غير متوازن'),
       head('قيود اليومية (اضغط مطولاً لعكس القيد)'),
       for (final g in () {
         final m = <String, List<Map<String, Object?>>>{};
