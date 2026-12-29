@@ -11,7 +11,7 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 late Database db;
-const fuels = ['بترول', 'ديزل', 'كيروسين'];
+const fuels = ['بترول', 'ديزل', 'كيروسين', 'زيوت'];
 const invoiceTypes = ['شراء', 'بيع', 'مرتجع شراء', 'مرتجع بيع'];
 const brand = Color(0xFF0B5D4E);
 Map<String, String> cfg = {};
@@ -31,7 +31,9 @@ const baseAccounts = [
   'مصاريف مستحقة',
   'رأس المال',
   'الأصول الثابتة',
-  'فروقات الصندوق'
+  'فروقات الصندوق',
+  'أرصدة افتتاحية',
+  'مخزون أول المدة'
 ];
 
 Future<void> accountTables(Database d) async {
@@ -180,6 +182,11 @@ Future<Map<String, num>> trialBalance() async {
       }
     }
   }
+  for (final o in await db.query('openings')) {
+    final a = o['amount'] as num;
+    if (o['kind'] == 'stock') add('مخزون أول المدة', a);
+    add('أرصدة افتتاحية', -a);
+  }
   res.removeWhere((k, v) => v.abs() < 0.005);
   return res;
 }
@@ -321,10 +328,11 @@ Future<List<List<String>>> chart() async {
       for (final b in boxes) '${b['name']}',
       ...of('عميل'),
       'الأصول الثابتة',
+      'مخزون أول المدة',
       for (final c in currencies.keys) fxName(c)
     ],
     'الخصوم': [...of('مورد'), 'مصاريف مستحقة'],
-    'حقوق الملكية': ['رأس المال'],
+    'حقوق الملكية': ['رأس المال', 'أرصدة افتتاحية'],
     'الإيرادات': ['المبيعات'],
     'المصروفات': [
       'المشتريات',
@@ -391,7 +399,7 @@ Future<void> main() async {
 
 Future<void> openDb() async {
   db = await openDatabase(p.join(await getDatabasesPath(), 'fuel_v2.db'),
-      version: 9, onUpgrade: (d, f, t) async {
+      version: 10, onUpgrade: (d, f, t) async {
     await upgrade(d, f, t);
     if (f < 4) await upgrade4(d);
     if (f < 5) await upgrade5(d);
@@ -399,6 +407,7 @@ Future<void> openDb() async {
     if (f < 7) await upgrade7(d);
     await upgrade8(d);
     await upgrade9(d);
+    await upgrade10(d);
   }, onCreate: (d, v) async {
     await createDb(d, v);
     await upgrade(d, 1, v);
@@ -408,6 +417,7 @@ Future<void> openDb() async {
     await upgrade7(d);
     await upgrade8(d);
     await upgrade9(d);
+    await upgrade10(d);
   });
   for (final r in await db.query('settings')) {
     cfg['${r['k']}'] = '${r['v']}';
@@ -485,6 +495,7 @@ Future<void> createDb(Database d, int v) async {
 }
 
 String? txDate;
+String txDoc = '';
 String now() {
   final n = DateTime.now().toIso8601String();
   return txDate == null ? n : '$txDate${n.substring(10)}';
@@ -540,6 +551,19 @@ Future<List<Map<String, Object?>>> people([String? kind]) {
       where: where.isEmpty ? null : where.join(' AND '), orderBy: 'name');
 }
 
+Future<void> upgrade10(Database d) async {
+  await d.execute(
+      'CREATE TABLE IF NOT EXISTS openings(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, ref TEXT, item TEXT, qty REAL, cost REAL, amount REAL, cur TEXT, rate REAL, original REAL, doc TEXT, date TEXT, opening_posted INTEGER)');
+  await d.execute(
+      'CREATE UNIQUE INDEX IF NOT EXISTS openings_key ON openings(kind, ref, item)');
+}
+
+String openingText(Map<String, Object?> o) {
+  final cur = '${o['cur']}';
+  final doc = '${o['doc'] ?? ''}';
+  return 'رصيد افتتاحي${doc.isEmpty ? '' : ' - مستند $doc'}${cur == 'YER' ? '' : ' (${fmt(o['original'])} ${currencies[cur]} بصرف ${fmt(o['rate'])})'}';
+}
+
 Future<void> upgrade9(Database d) async {
   await d.execute(
       'CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, phone TEXT, station_id TEXT, pin TEXT, active INTEGER, perms TEXT)');
@@ -577,6 +601,7 @@ Future<void> stamped(
         (await db.rawQuery('SELECT IFNULL(MAX(id), 0) x FROM $t')).first['x'];
   }
   txDate = meta['date'];
+  txDoc = (meta['doc'] ?? '').trim();
   try {
     await save();
   } finally {
@@ -722,11 +747,15 @@ class _HomeState extends State<Home> {
                         meta['date'] = d.toIso8601String().substring(0, 10));
                   }
                 }),
-            input('رقم المستند', (v) => meta['doc'] = v, digits: false),
+            TextFormField(
+                initialValue: meta['doc'],
+                decoration: const InputDecoration(labelText: 'رقم المستند'),
+                onChanged: (v) => meta['doc'] = v),
           ]));
 
   Future<void> form(String title, List<Field> fields,
-      Future<void> Function(Map<String, String>) save) async {
+      Future<void> Function(Map<String, String>) save,
+      [Map<String, String>? start]) async {
     final values = {
       for (final f in fields)
         f.key: f.options == null || f.options!.containsKey(f.initial)
@@ -734,7 +763,7 @@ class _HomeState extends State<Home> {
             : f.options!.keys.first
     };
     var busy = false;
-    final meta = newMeta();
+    final meta = start ?? newMeta();
     final dated = fields.any((f) => f.key == 'amount' || f.key == 'qty');
     await showDialog(
       context: context,
@@ -2033,7 +2062,7 @@ class _HomeState extends State<Home> {
         ((await db.rawQuery(sql)).first['x'] ?? 0) as num;
     final cost = {
       for (final r in await db.rawQuery(
-          "SELECT fuel, SUM(total)/SUM(qty) c FROM invoices WHERE type = 'شراء' GROUP BY fuel"))
+          "SELECT fuel, SUM(total)/SUM(qty) c FROM (SELECT fuel, total, qty FROM invoices WHERE type = 'شراء' UNION ALL SELECT item AS fuel, amount AS total, qty FROM openings WHERE kind = 'stock' AND amount > 0) GROUP BY fuel"))
         r['fuel']: r['c'] as num
     };
     num value = 0, cogs = 0;
@@ -2151,6 +2180,17 @@ class _HomeState extends State<Home> {
         }
         for (final r in await db.query('shifts')) {
           put(r, 'منصرف', 'وردية ${r['worker']}', r['station_id'], (r['curr'] as num) - (r['prev'] as num));
+        }
+        for (final o
+            in await db.query('openings', where: "kind = 'stock'")) {
+          rows.add([
+            '${o['date']}',
+            'رصيد افتتاحي',
+            openingText(o),
+            place('${o['ref']}'),
+            '${o['item']}',
+            fmt(o['qty'])
+          ]);
         }
         rows.sort((a, b) => b[0].compareTo(a[0]));
         return (['التاريخ', 'الحركة', 'البيان', 'المخزن', 'الوقود', 'الكمية'], rows);
@@ -2446,13 +2486,27 @@ class _HomeState extends State<Home> {
       if (j['dr'] == key) add(j['created_at'], '${j['note']}', a);
       if (j['cr'] == key) add(j['created_at'], '${j['note']}', -a);
     }
+    for (final o in await db.query('openings')) {
+      final a = o['amount'] as num;
+      final text = openingText(o);
+      if (isParty && o['kind'] != 'stock' && '${o['ref']}' == id) {
+        add(o['date'], text, a);
+      }
+      if (key == 'أرصدة افتتاحية') add(o['date'], text, -a);
+      if (key == 'مخزون أول المدة' && o['kind'] == 'stock') {
+        add(o['date'], text, a);
+      }
+    }
     items.sort((a, b) => a.$1.compareTo(b.$1));
     if (owner != null) {
       final real = (owner['balance'] as num) * (isParty && !customer ? -1 : 1);
       final other = real - items.fold<num>(0, (a, e) => a + e.$3);
       if (other.abs() > 0.01) items.insert(0, ('', 'رصيد سابق', other));
     }
-    return items;
+    return [
+      ...items.where((e) => e.$2.startsWith('رصيد افتتاحي')),
+      ...items.where((e) => !e.$2.startsWith('رصيد افتتاحي'))
+    ];
   }
 
   Future<List<(String, List<(String, String, num)>)>> ledgers(
@@ -2485,7 +2539,14 @@ class _HomeState extends State<Home> {
         add(r['created_at'], r['fuel'], 'وردية ${r['worker']}',
             (r['prev'] as num) - (r['curr'] as num));
       }
-      moves.sort((a, b) => a.$1.compareTo(b.$1));
+      for (final o in await db.query('openings',
+          where: "kind = 'stock' AND ref = ?", whereArgs: [id])) {
+        add(o['date'], o['item'], openingText(o), o['qty'] as num);
+      }
+      int rank(String t) => t.startsWith('رصيد افتتاحي') ? 0 : 1;
+      moves.sort((a, b) => rank(a.$3) != rank(b.$3)
+          ? rank(a.$3) - rank(b.$3)
+          : a.$1.compareTo(b.$1));
       final stock =
           await db.query('stock', where: 'station_id = ?', whereArgs: [id]);
       final result = <(String, List<(String, String, num)>)>[];
@@ -2882,7 +2943,7 @@ class _HomeState extends State<Home> {
         final valid = (await test.query('sqlite_master',
                     where: "name = 'cashboxes'"))
                 .isNotEmpty &&
-            await test.getVersion() <= 9;
+            await test.getVersion() <= 10;
         await test.close();
         if (!valid) throw StateError('الملف ليس نسخة صالحة من هذا التطبيق');
         await db.close();
@@ -3274,6 +3335,200 @@ class _HomeState extends State<Home> {
                     ))));
   }
 
+  Future<void> openingForm(String kind, [Map<String, Object?>? row]) async {
+    final stock = kind == 'stock';
+    final customer = kind == 'customer';
+    final word = customer ? 'عميل' : 'مورد';
+    final parties = stock
+        ? <Map<String, Object?>>[]
+        : await db.query('parties',
+            where: 'kind = ?', whereArgs: [word], orderBy: 'name');
+    final old = row ?? <String, Object?>{};
+    final cur = '${old['cur'] ?? 'YER'}';
+    final positiveSide = (old['amount'] as num? ?? (customer ? 1 : -1)) >= 0;
+    final meta = newMeta();
+    if (row != null) {
+      meta['date'] = '${row['date']}';
+      meta['doc'] = '${row['doc'] ?? ''}';
+    }
+    await form(row == null ? 'رصيد افتتاحي' : 'تعديل رصيد (صفر للحذف)', [
+      if (stock && row == null) ...[
+        Field('loc', 'المحطة / المخزن', options: places(), initial: station),
+        Field('item', 'الصنف', options: {for (final f in fuels) f: f}),
+      ],
+      if (stock) ...[
+        Field('qty', 'الكمية الافتتاحية',
+            numeric: true, initial: '${old['qty'] ?? ''}'),
+        Field('cost', 'تكلفة الوحدة',
+            numeric: true, initial: '${old['cost'] ?? ''}'),
+      ],
+      if (!stock && row == null) ...[
+        Field('party', word, options: {
+          '': 'جديد (اكتب اسمه)',
+          for (final p in parties) '${p['id']}': '${p['name']}'
+        }),
+        Field('newName', 'اسم $word الجديد'),
+        Field('grp', 'محطة $word الجديد',
+            options: {for (var i = 1; i <= 4; i++) 's$i': place('s$i')},
+            initial: station),
+      ],
+      if (!stock) ...[
+        Field('amount', 'الرصيد الافتتاحي',
+            numeric: true, initial: '${old['original'] ?? ''}'),
+        Field('dir', 'الاتجاه',
+            options: customer
+                ? {'debit': 'عليه (مدين لنا)', 'credit': 'له (دائن)'}
+                : {'credit': 'له (علينا دفعه)', 'debit': 'عليه (لنا عنده)'},
+            initial: positiveSide ? 'debit' : 'credit'),
+      ],
+      Field('cur', 'العملة',
+          options: {'YER': 'ريال يمني', ...currencies}, initial: cur),
+      Field('rate', 'سعر الصرف (لغير اليمني)',
+          numeric: true, initial: '${old['rate'] ?? '1'}'),
+    ], (v) async {
+      final date = now().substring(0, 10);
+      final c = v['cur']!;
+      final rate = c == 'YER' ? 1.0 : positive(v, 'rate');
+      if (c != 'YER' && rate == 1) throw StateError('أدخل سعر الصرف');
+      final original = number(need(v, stock ? 'qty' : 'amount'));
+      final cost = stock ? number(v['cost']) : 0.0;
+      final value = stock
+          ? original * cost * rate
+          : original * rate * (v['dir'] == 'debit' ? 1 : -1);
+      var ref = '${old['ref'] ?? (stock ? v['loc'] : v['party'])}';
+      final item = '${old['item'] ?? (stock ? v['item'] : '')}';
+      if (row == null && original <= 0) throw StateError('أدخل رقماً أكبر من صفر');
+      if (!stock && row == null && ref.isEmpty) {
+        final name = need(v, 'newName');
+        final same =
+            await db.query('parties', where: 'name = ?', whereArgs: [name]);
+        if (same.isNotEmpty) {
+          throw StateError('الاسم مسجل من قبل، اختره من القائمة');
+        }
+        if (!await confirm('$word جديد: $name\nهل توافق على إضافته؟')) {
+          throw StateError('لم تتم الإضافة');
+        }
+        ref = '${await db.insert('parties', {
+              'name': name,
+              'kind': word,
+              'grp': v['grp']
+            })}';
+      }
+      await db.transaction((t) async {
+        // يُرحَّل الفرق فقط عن المسجّل، فلا يتكرر الأثر
+        final found = await t.query('openings',
+            where: 'kind = ? AND ref = ? AND item = ?',
+            whereArgs: [kind, ref, item]);
+        if (row == null && found.isNotEmpty) {
+          throw StateError('لهذا الحساب رصيد افتتاحي، اضغطه لتعديله');
+        }
+        final prior = found.isEmpty ? null : found.first;
+        if (stock) {
+          await addStock(
+              t, ref, item, original - (prior?['qty'] as num? ?? 0));
+        } else {
+          await side(t, 'party:$ref',
+              value - (prior?['amount'] as num? ?? 0).toDouble());
+        }
+        if (original == 0) {
+          await t.delete('openings', where: 'id = ?', whereArgs: [old['id']]);
+          return;
+        }
+        final data = {
+          'kind': kind,
+          'ref': ref,
+          'item': item,
+          'qty': stock ? original : 0,
+          'cost': cost,
+          'amount': value,
+          'cur': c,
+          'rate': rate,
+          'original': stock ? value / rate : original,
+          'doc': txDoc,
+          'date': date,
+          'opening_posted': 1
+        };
+        if (prior == null) {
+          await t.insert('openings', data);
+        } else {
+          await t.update('openings', data,
+              where: 'id = ?', whereArgs: [prior['id']]);
+        }
+      });
+    }, meta);
+  }
+
+  Future<void> openingsPage() async {
+    if (deny('admin')) return;
+    var rows = await db.query('openings', orderBy: 'id');
+    var names = {
+      for (final p in await db.query('parties')) '${p['id']}': '${p['name']}'
+    };
+    if (!mounted) return;
+    const tabs = {
+      'stock': 'المخزون',
+      'customer': 'العملاء',
+      'supplier': 'الموردين'
+    };
+    await Navigator.push(
+        context,
+        MaterialPageRoute<void>(
+            builder: (page) => StatefulBuilder(
+                builder: (page, redraw) => DefaultTabController(
+                    length: 3,
+                    child: Scaffold(
+                      appBar: AppBar(
+                          title: const Text('الأرصدة الافتتاحية'),
+                          bottom: TabBar(
+                              labelColor: Colors.white,
+                              unselectedLabelColor: Colors.white70,
+                              tabs: [
+                                for (final t in tabs.values) Tab(text: t)
+                              ])),
+                      body: TabBarView(children: [
+                        for (final k in tabs.keys)
+                          ListView(
+                              padding: const EdgeInsets.all(10),
+                              children: [
+                                for (final r in [
+                                  null,
+                                  ...rows.where((r) => r['kind'] == k)
+                                ])
+                                  Card(
+                                      child: ListTile(
+                                          leading: Icon(r == null
+                                              ? Icons.add_circle
+                                              : Icons.flag),
+                                          title: Text(r == null
+                                              ? 'إضافة رصيد افتتاحي'
+                                              : k == 'stock'
+                                                  ? '${place('${r['ref']}')} - ${r['item']}'
+                                                  : names['${r['ref']}'] ?? '-'),
+                                          subtitle: r == null
+                                              ? null
+                                              : Text(
+                                                  '${r['date']} | ${openingText(r)}'),
+                                          trailing: r == null
+                                              ? null
+                                              : Text(k == 'stock'
+                                                  ? fmt(r['qty'])
+                                                  : '${fmt((r['amount'] as num).abs())}\n${(r['amount'] as num) > 0 ? 'عليه' : 'له'}'),
+                                          onTap: () async {
+                                            await openingForm(k, r);
+                                            rows = await db.query('openings',
+                                                orderBy: 'id');
+                                            names = {
+                                              for (final p in await db
+                                                  .query('parties'))
+                                                '${p['id']}': '${p['name']}'
+                                            };
+                                            redraw(() {});
+                                          }))
+                              ])
+                      ]),
+                    )))));
+  }
+
   Future<List<Widget>> content() async {
     if (user != null) return workerContent();
     Widget row(String title, String sub, [String? end, VoidCallback? tap,
@@ -3471,6 +3726,7 @@ class _HomeState extends State<Home> {
         button('مصروف مستحق', () => accrued(false)),
         button('سداد مستحق', () => accrued(true)),
         button('حساب جديد', addAccount),
+        button('أرصدة افتتاحية', openingsPage),
         button('نسخ الميزان إلى Excel', copyTrial),
       ]),
       Wrap(children: [
