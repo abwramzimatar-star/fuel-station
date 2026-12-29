@@ -152,12 +152,17 @@ Future<Map<String, num>> trialBalance() async {
   for (final r in await db.query('shifts')) {
     add('المبيعات', -(r['total'] as num));
     for (final (k, v) in debtsOf(r['debts'])) {
-      if (!k.startsWith('party:')) add(k, v);
+      if (!k.startsWith('party:')) {
+        add(k.startsWith('fx:') ? fxName(k.substring(3)) : k, v);
+      }
     }
     if (r['actual'] != null) {
       add('فروقات الصندوق',
           (r['total'] as num) - (r['credit'] as num) - (r['actual'] as num));
     }
+  }
+  for (final r in await db.query('fx', where: 'shift_id IS NULL')) {
+    add(fxName('${r['cur']}'), r['local'] as num);
   }
   for (final m in await db.query('cash_movements')) {
     final a = m['amount'] as num;
@@ -183,23 +188,95 @@ Future<void> shareReport(String title, List<String> headers,
     List<List<String>> rows, String format) async {
   final date = now().substring(0, 10);
   late Uint8List bytes;
+  final amountAt = headers.indexOf('المبلغ');
+  if (amountAt >= 0) {
+    final moveAt = headers.indexOf('الحركة');
+    final sums = <String, double>{};
+    for (final r in rows) {
+      final k = moveAt < 0 ? '' : r[moveAt];
+      sums[k] = (sums[k] ?? 0) +
+          (double.tryParse(r[amountAt].replaceAll(',', '')) ?? 0);
+    }
+    rows = [
+      ...rows,
+      for (final e in sums.entries)
+        List.generate(
+            headers.length,
+            (i) => i == amountAt
+                ? fmt(e.value)
+                : i == 0
+                    ? 'الإجمالي ${e.key}'
+                    : '')
+    ];
+  }
   if (format == 'pdf') {
     final font = pw.Font.ttf(await rootBundle.load('assets/font.ttf'));
     final doc = pw.Document();
+    final page =
+        headers.length > 4 ? PdfPageFormat.a4.landscape : PdfPageFormat.a4;
+    const margin = 24.0;
+    double flex(String h) =>
+        const {
+          'م': 0.6,
+          'الحالة': 0.9,
+          'العملة': 1.1,
+          'الوحدة': 1.1,
+          'البيان': 3.4,
+          'الحساب': 2.4,
+          'الاسم': 2.4,
+          'اسم الحساب': 2.6
+        }[h] ??
+        1.7;
+    final all = headers.fold(0.0, (a, h) => a + flex(h));
+    final number = RegExp(r'^-?[\d,]+(\.\d+)?$|^\d{4}-\d{2}-\d{2}$');
+    pw.Widget cell(String text, int col, {bool head = false}) {
+      final plain = !head && number.hasMatch(text);
+      final room = (page.width - margin * 2) * flex(headers[col]) / all - 8;
+      final size = plain && text.length * 5.6 > room
+          ? room / (text.length * .62)
+          : 9.0;
+      return pw.Padding(
+          padding: const pw.EdgeInsets.all(4),
+          child: pw.Text(text,
+              softWrap: !plain,
+              textAlign: pw.TextAlign.center,
+              textDirection:
+                  plain ? pw.TextDirection.ltr : pw.TextDirection.rtl,
+              style: pw.TextStyle(fontSize: size)));
+    }
+
+    // الأعمدة تُرتَّب من اليمين إلى اليسار
+    final order = [for (var i = headers.length - 1; i >= 0; i--) i];
     doc.addPage(pw.MultiPage(
       maxPages: 500,
-      pageFormat: PdfPageFormat.a4,
+      pageFormat: page,
+      margin: const pw.EdgeInsets.all(margin),
       theme: pw.ThemeData.withFont(base: font, bold: font),
       textDirection: pw.TextDirection.rtl,
       build: (c) => [
-        pw.Text(title, style: const pw.TextStyle(fontSize: 20)),
+        pw.Text(title, style: const pw.TextStyle(fontSize: 18)),
         pw.Text('تاريخ الإصدار $date'),
-        pw.SizedBox(height: 12),
-        pw.TableHelper.fromTextArray(
-          headers: headers.reversed.toList(),
-          data: [for (final r in rows) r.reversed.toList()],
-          cellAlignment: pw.Alignment.center,
-          headerDecoration: const pw.BoxDecoration(color: PdfColors.teal100),
+        pw.SizedBox(height: 10),
+        pw.Table(
+          border: pw.TableBorder.all(width: .5, color: PdfColors.grey600),
+          columnWidths: {
+            for (var i = 0; i < order.length; i++)
+              i: pw.FlexColumnWidth(flex(headers[order[i]]))
+          },
+          children: [
+            pw.TableRow(
+                repeat: true,
+                decoration: const pw.BoxDecoration(color: PdfColors.teal100),
+                children: [
+                  for (final i in order) cell(headers[i], i, head: true)
+                ]),
+            for (final r in rows)
+              pw.TableRow(
+                  decoration: r.any((x) => x.startsWith('الإجمالي'))
+                      ? const pw.BoxDecoration(color: PdfColors.grey300)
+                      : null,
+                  children: [for (final i in order) cell(r[i], i)]),
+          ],
         ),
       ],
     ));
@@ -243,7 +320,8 @@ Future<List<List<String>>> chart() async {
     'الأصول': [
       for (final b in boxes) '${b['name']}',
       ...of('عميل'),
-      'الأصول الثابتة'
+      'الأصول الثابتة',
+      for (final c in currencies.keys) fxName(c)
     ],
     'الخصوم': [...of('مورد'), 'مصاريف مستحقة'],
     'حقوق الملكية': ['رأس المال'],
@@ -313,12 +391,13 @@ Future<void> main() async {
 
 Future<void> openDb() async {
   db = await openDatabase(p.join(await getDatabasesPath(), 'fuel_v2.db'),
-      version: 7, onUpgrade: (d, f, t) async {
+      version: 8, onUpgrade: (d, f, t) async {
     await upgrade(d, f, t);
     if (f < 4) await upgrade4(d);
     if (f < 5) await upgrade5(d);
     if (f < 6) await upgrade6(d);
-    await upgrade7(d);
+    if (f < 7) await upgrade7(d);
+    await upgrade8(d);
   }, onCreate: (d, v) async {
     await createDb(d, v);
     await upgrade(d, 1, v);
@@ -326,6 +405,7 @@ Future<void> openDb() async {
     await upgrade5(d);
     await upgrade6(d);
     await upgrade7(d);
+    await upgrade8(d);
   });
   for (final r in await db.query('settings')) {
     cfg['${r['k']}'] = '${r['v']}';
@@ -405,6 +485,18 @@ String? txDate;
 String now() {
   final n = DateTime.now().toIso8601String();
   return txDate == null ? n : '$txDate${n.substring(10)}';
+}
+
+const currencies = {
+  'SAR': 'ريال سعودي',
+  'USD': 'دولار أمريكي',
+  'OMR': 'ريال عماني'
+};
+String fxName(String c) => 'عملة ${currencies[c]}';
+
+Future<void> upgrade8(Database d) async {
+  await d.execute(
+      'CREATE TABLE IF NOT EXISTS fx(id INTEGER PRIMARY KEY AUTOINCREMENT, box TEXT, cur TEXT, qty REAL, rate REAL, local REAL, shift_id INTEGER, created_at TEXT)');
 }
 
 Future<void> upgrade7(Database d) async {
@@ -926,6 +1018,462 @@ class _HomeState extends State<Home> {
     });
   }
 
+  Future<String?> ask(String title, String initial) {
+    var value = initial;
+    return showDialog<String>(
+        context: context,
+        builder: (c) => AlertDialog(
+              title: Text(title),
+              content: TextFormField(
+                  initialValue: initial,
+                  autofocus: true,
+                  onChanged: (v) => value = v),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(c),
+                    child: const Text('إلغاء')),
+                FilledButton(
+                    onPressed: () => Navigator.pop(c, value),
+                    child: const Text('موافق')),
+              ],
+            ));
+  }
+
+  Future<void> buyCurrency() async {
+    final boxes = await options('cashboxes');
+    final sid = station;
+    await form('شراء عملة', [
+      Field('cur', 'العملة', options: currencies),
+      Field('amount', 'الكمية', numeric: true),
+      Field('rate', 'سعر الصرف', numeric: true),
+      Field('box', 'من صندوق', options: {sid: boxes[sid]!, ...boxes}),
+      Field('note', 'البيان'),
+    ], (v) async {
+      final qty = positive(v, 'amount'), rate = positive(v, 'rate');
+      await db.transaction((t) async {
+        await moveCash(
+            t,
+            v['box'],
+            null,
+            qty * rate,
+            'شراء عملة',
+            '${currencies[v['cur']]} ${fmt(qty)} بسعر ${fmt(rate)} ${v['note']}',
+            sid);
+        await t.insert('fx', {
+          'box': v['box'],
+          'cur': v['cur'],
+          'qty': qty,
+          'rate': rate,
+          'local': qty * rate,
+          'created_at': now()
+        });
+      });
+    });
+  }
+
+  Widget box(String label, String value, [Color color = brand]) => Container(
+      margin: const EdgeInsets.all(3),
+      padding: const EdgeInsets.all(6),
+      decoration: BoxDecoration(
+          color: color.withAlpha(30), borderRadius: BorderRadius.circular(10)),
+      child: Column(children: [
+        Text(label, style: const TextStyle(fontSize: 11)),
+        FittedBox(
+            child: Text(value,
+                style: TextStyle(color: color, fontWeight: FontWeight.bold))),
+      ]));
+
+  Future<void> dailyShift() async {
+    final sid = station;
+    final nozzles = await db.query('nozzles',
+        where: 'station_id = ?', whereArgs: [sid], orderBy: 'id');
+    final workers = [
+      for (final r in await db.rawQuery('SELECT DISTINCT worker FROM shifts'))
+        '${r['worker']}'
+    ];
+    final stock = {
+      for (final r in await db
+          .query('stock', where: 'station_id = ?', whereArgs: [sid]))
+        r['fuel']: r['qty'] as num
+    };
+    final customers = {
+      for (final r in await db.query('parties',
+          where: "kind = 'عميل'", orderBy: 'name'))
+        'party:${r['id']}': '${r['name']}'
+    };
+    final meta = newMeta();
+    final curr = <Object?, String>{};
+    final rates = <Object?, String>{
+      for (final n in nozzles) n['id']: '${n['price']}'
+    };
+    final fxQty = <String, String>{};
+    final fxRate = {for (final c in currencies.keys) c: cfg['rate_$c'] ?? ''};
+    final debts = <Line>[];
+    var worker = '', cash = '', busy = false;
+
+    double prev(Map<String, Object?> n) =>
+        (n['last_reading'] as num).toDouble();
+    double liters(Map<String, Object?> n) {
+      final c = val(curr[n['id']] ?? '');
+      return c > prev(n) ? c - prev(n) : 0;
+    }
+
+    double total(Map<String, Object?> n) => liters(n) * val(rates[n['id']]!);
+    double sales() => nozzles.fold(0.0, (a, n) => a + total(n));
+    double credit() => debts.fold(0.0, (a, l) => a + val(l.text));
+    double fx(String c) => val(fxQty[c] ?? '') * val(fxRate[c] ?? '');
+    double foreign() => currencies.keys.fold(0.0, (a, c) => a + fx(c));
+    double due() => sales() - credit() - foreign();
+
+    Future<void> creditLines() => showDialog<void>(
+        context: context,
+        builder: (c) => StatefulBuilder(
+            builder: (c, draw) => AlertDialog(
+                  title: const Text('المبيعات الآجل'),
+                  content: SizedBox(
+                      width: double.maxFinite,
+                      child: SingleChildScrollView(
+                          child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                            ...lineRows(debts, customers, draw, false),
+                            Wrap(children: [
+                              TextButton(
+                                  onPressed: () =>
+                                      draw(() => debts.add(Line())),
+                                  child: const Text('سطر جديد')),
+                              TextButton(
+                                  onPressed: () async {
+                                    final name = (await ask(
+                                                'اسم العميل الجديد', ''))
+                                            ?.trim() ??
+                                        '';
+                                    if (name.isEmpty) return;
+                                    final same = await db.query('parties',
+                                        where: 'name = ?', whereArgs: [name]);
+                                    if (same.isNotEmpty) {
+                                      message(StateError('الاسم مسجل من قبل'));
+                                      return;
+                                    }
+                                    if (!await confirm(
+                                        'عميل جديد: $name\nهل توافق على إضافته؟')) {
+                                      return;
+                                    }
+                                    final id = await db.insert('parties', {
+                                      'name': name,
+                                      'kind': 'عميل',
+                                      'grp': sid
+                                    });
+                                    customers['party:$id'] = name;
+                                    draw(() => debts
+                                        .add(Line()..acc = 'party:$id'));
+                                  },
+                                  child: const Text('عميل جديد')),
+                            ]),
+                            Text('إجمالي المبلغ ${fmt(credit())}'),
+                          ]))),
+                  actions: [
+                    FilledButton(
+                        onPressed: () => Navigator.pop(c),
+                        child: const Text('تم'))
+                  ],
+                )));
+
+    Future<void> save() async {
+      final used = nozzles
+          .where((n) => (curr[n['id']] ?? '').trim().isNotEmpty)
+          .toList();
+      if (worker.trim().isEmpty || cash.trim().isEmpty || used.isEmpty) {
+        throw StateError('أدخل العامل والنقد وقراءة مسدس واحد على الأقل');
+      }
+      for (final n in used) {
+        if (number(curr[n['id']]) <= prev(n) || val(rates[n['id']]!) <= 0) {
+          throw StateError('راجع القراءة والسعر في ${n['name']}');
+        }
+      }
+      if (debts.any((l) => l.acc == null || val(l.text) <= 0)) {
+        throw StateError('أكمل العميل والمبلغ في كل سطر آجل');
+      }
+      for (final c in currencies.keys) {
+        if (number(fxQty[c]) > 0 && number(fxRate[c]) <= 0) {
+          throw StateError('أدخل سعر صرف ${currencies[c]}');
+        }
+      }
+      if (credit() + foreign() > sales() + 0.001) {
+        throw StateError('الآجل والعملات أكبر من قيمة المبيعات');
+      }
+      final actual = number(cash);
+      final diff = actual - due();
+      await stamped(
+          meta,
+          () => db.transaction((t) async {
+                final pool = <(String, double)>[
+                  for (final l in debts) (l.acc!, val(l.text)),
+                  for (final c in currencies.keys)
+                    if (fx(c) > 0) ('fx:$c', fx(c))
+                ];
+                var cashLeft = actual;
+                for (var i = 0; i < used.length; i++) {
+                  final n = used[i];
+                  final value = total(n);
+                  var room = value;
+                  final parts = <(String, double)>[];
+                  while (pool.isNotEmpty && room > 0.001) {
+                    final (k, v) = pool.first;
+                    final take = v < room ? v : room;
+                    parts.add((k, take));
+                    room -= take;
+                    if (v - take > 0.001) {
+                      pool[0] = (k, v - take);
+                    } else {
+                      pool.removeAt(0);
+                    }
+                  }
+                  final got = i == used.length - 1 || cashLeft < room
+                      ? cashLeft
+                      : room;
+                  cashLeft -= got;
+                  final reading = number(curr[n['id']]);
+                  final changed = await t.update(
+                      'nozzles', {'last_reading': reading},
+                      where: 'id = ? AND last_reading = ?',
+                      whereArgs: [n['id'], prev(n)]);
+                  if (changed == 0) throw StateError('تغيرت قراءة ${n['name']}');
+                  await addStock(t, sid, '${n['fuel']}', -liters(n));
+                  for (final (k, v) in parts) {
+                    await side(t, k, v);
+                  }
+                  await moveCash(t, null, sid, got, 'مبيعات وردية',
+                      worker.trim(), sid);
+                  final move = got > 0
+                      ? (await t.rawQuery(
+                              'SELECT MAX(id) x FROM cash_movements'))
+                          .first['x']
+                      : null;
+                  final shift = await t.insert('shifts', {
+                    'station_id': sid,
+                    'nozzle': n['name'],
+                    'nozzle_id': n['id'],
+                    'fuel': n['fuel'],
+                    'worker': worker.trim(),
+                    'prev': prev(n),
+                    'curr': reading,
+                    'price': val(rates[n['id']]!),
+                    'total': value,
+                    'credit': value - room,
+                    'actual': got,
+                    'debts': parts.map((e) => '${e.$1}=${e.$2}').join(';'),
+                    'move_id': move,
+                    'created_at': now(),
+                  });
+                  for (final (k, v) in parts) {
+                    if (!k.startsWith('fx:')) continue;
+                    final c = k.substring(3);
+                    await t.insert('fx', {
+                      'box': sid,
+                      'cur': c,
+                      'qty': v / number(fxRate[c]),
+                      'rate': number(fxRate[c]),
+                      'local': v,
+                      'shift_id': shift,
+                      'created_at': now()
+                    });
+                  }
+                }
+              }));
+      for (final c in currencies.keys) {
+        if (val(fxRate[c]!) <= 0) continue;
+        await db.rawInsert('INSERT OR REPLACE INTO settings VALUES(?, ?)',
+            ['rate_$c', fxRate[c]]);
+        cfg['rate_$c'] = fxRate[c]!;
+      }
+      if (diff.abs() >= 0.01) {
+        warning = '${warning ?? ''}\n${diff < 0 ? 'عجز' : 'فائض'} ${fmt(diff.abs())}';
+      }
+    }
+
+    InputDecoration deco(String label) => InputDecoration(
+        labelText: label, isDense: true, border: const OutlineInputBorder());
+    const digits = TextInputType.numberWithOptions(decimal: true);
+
+    await Navigator.push(
+        context,
+        MaterialPageRoute<void>(
+            builder: (page) => StatefulBuilder(
+                builder: (page, redraw) => Scaffold(
+                      appBar: AppBar(
+                          title: Text('الوردية اليومية - ${place(sid)}')),
+                      body: SingleChildScrollView(
+                          padding: const EdgeInsets.all(10),
+                          child: Column(children: [
+                            Autocomplete<String>(
+                                optionsBuilder: (e) => e.text.isEmpty
+                                    ? const <String>[]
+                                    : workers.where(
+                                        (w) => w.startsWith(e.text.trim())),
+                                onSelected: (w) => worker = w,
+                                fieldViewBuilder: (c, text, focus, submit) =>
+                                    TextField(
+                                        controller: text,
+                                        focusNode: focus,
+                                        decoration: deco('اسم عامل الوردية'),
+                                        onChanged: (v) => worker = v)),
+                            docFields(meta),
+                            for (final n in nozzles)
+                              Card(
+                                  key: ValueKey('n${n['id']}'),
+                                  child: Padding(
+                                      padding: const EdgeInsets.all(8),
+                                      child: Column(children: [
+                                        Container(
+                                            width: double.infinity,
+                                            padding: const EdgeInsets.all(6),
+                                            color: fuelColor(n['fuel']),
+                                            child: Text(
+                                                '${n['name']} - ${n['fuel']}',
+                                                style: const TextStyle(
+                                                    color: Colors.white))),
+                                        const SizedBox(height: 6),
+                                        Row(children: [
+                                          Expanded(
+                                              child: box('القراءة السابقة',
+                                                  fmt(prev(n)))),
+                                          Expanded(
+                                              child: TextFormField(
+                                                  keyboardType: digits,
+                                                  decoration:
+                                                      deco('القراءة الحالية'),
+                                                  onChanged: (v) => redraw(() =>
+                                                      curr[n['id']] = v))),
+                                        ]),
+                                        Row(children: [
+                                          Expanded(
+                                              child: box(
+                                                  'اللترات', fmt(liters(n)))),
+                                          Expanded(
+                                              child: GestureDetector(
+                                                  onLongPress: () async {
+                                                    final v = await ask(
+                                                        'سعر هذه الوردية فقط',
+                                                        rates[n['id']]!);
+                                                    if (v != null &&
+                                                        val(v) > 0) {
+                                                      redraw(() =>
+                                                          rates[n['id']] = v);
+                                                    }
+                                                  },
+                                                  child: box(
+                                                      'السعر (ضغط مطول)',
+                                                      fmt(val(rates[n['id']]!)),
+                                                      val(rates[n['id']]!) !=
+                                                              n['price']
+                                                          ? Colors.deepOrange
+                                                          : brand))),
+                                          Expanded(
+                                              child: box(
+                                                  'الإجمالي', fmt(total(n)))),
+                                        ]),
+                                        if ((curr[n['id']] ?? '').isNotEmpty &&
+                                            val(curr[n['id']]!) <= prev(n))
+                                          const Text(
+                                              'القراءة أقل من السابقة أو تساويها',
+                                              style:
+                                                  TextStyle(color: Colors.red)),
+                                        if (nozzles
+                                                .where((m) =>
+                                                    m['fuel'] == n['fuel'])
+                                                .fold(0.0,
+                                                    (a, m) => a + liters(m)) >
+                                            (stock[n['fuel']] ?? 0))
+                                          Text(
+                                              'الخزان لا يكفي، المتوفر ${fmt(stock[n['fuel']])}',
+                                              style: const TextStyle(
+                                                  color: Colors.red)),
+                                      ]))),
+                            box('إجمالي مبيعات الوردية', fmt(sales())),
+                            for (final c in currencies.entries)
+                              Padding(
+                                  padding: const EdgeInsets.only(top: 6),
+                                  child: Row(children: [
+                                    Expanded(
+                                        child: TextFormField(
+                                            keyboardType: digits,
+                                            decoration: deco(c.value),
+                                            onChanged: (v) => redraw(
+                                                () => fxQty[c.key] = v))),
+                                    const SizedBox(width: 6),
+                                    SizedBox(
+                                        width: 80,
+                                        child: TextFormField(
+                                            initialValue: fxRate[c.key],
+                                            keyboardType: digits,
+                                            decoration: deco('الصرف'),
+                                            onChanged: (v) => redraw(
+                                                () => fxRate[c.key] = v))),
+                                    SizedBox(
+                                        width: 110,
+                                        child:
+                                            box('بالمحلي', fmt(fx(c.key)))),
+                                  ])),
+                            Row(children: [
+                              Expanded(
+                                  child: box('المطلوب نقداً', fmt(due()))),
+                              Expanded(
+                                  child: GestureDetector(
+                                      onTap: () async {
+                                        await creditLines();
+                                        redraw(() {});
+                                      },
+                                      child: box('المبيعات آجل (اضغط)',
+                                          fmt(credit()), Colors.deepPurple))),
+                            ]),
+                            TextFormField(
+                                keyboardType: digits,
+                                decoration: deco('النقد المسلَّم للصندوق'),
+                                onChanged: (v) => redraw(() => cash = v)),
+                            if (cash.isNotEmpty)
+                              box(
+                                  val(cash) < due() - 0.01
+                                      ? 'عجز'
+                                      : val(cash) > due() + 0.01
+                                          ? 'فائض'
+                                          : 'مطابق',
+                                  fmt((val(cash) - due()).abs()),
+                                  val(cash) < due() - 0.01
+                                      ? Colors.red
+                                      : brand),
+                            const SizedBox(height: 8),
+                            SizedBox(
+                                width: double.infinity,
+                                child: FilledButton(
+                                    onPressed: () async {
+                                      if (busy) return;
+                                      busy = true;
+                                      warning = null;
+                                      try {
+                                        await save();
+                                        if (page.mounted) Navigator.pop(page);
+                                        if (mounted) {
+                                          setState(() {});
+                                          if (warning != null) {
+                                            message(StateError(warning!));
+                                          }
+                                        }
+                                      } catch (e) {
+                                        busy = false;
+                                        message(e);
+                                      }
+                                    },
+                                    child: const Text('حفظ الوردية'))),
+                            TextButton.icon(
+                                onPressed: buyCurrency,
+                                icon: const Icon(Icons.currency_exchange,
+                                    size: 18),
+                                label: const Text('شراء عملة')),
+                          ])),
+                    ))));
+  }
+
   Future<void> coverShift(Map<String, Object?> r) async {
     if (r['actual'] == null) return;
     final all = {
@@ -998,6 +1546,7 @@ class _HomeState extends State<Home> {
               t, sid, '${r['fuel']}', (r['curr'] as num) - (r['prev'] as num) + 0.0);
           await t.delete('cash_movements',
               where: 'id = ?', whereArgs: [r['move_id'] ?? -1]);
+          await t.delete('fx', where: 'shift_id = ?', whereArgs: [r['id']]);
           await t.delete('shifts', where: 'id = ?', whereArgs: [r['id']]);
         });
       });
@@ -1406,7 +1955,7 @@ class _HomeState extends State<Home> {
     num sum = 0;
     for (final r in await db.query('shifts')) {
       for (final (k, v) in debtsOf(r['debts'])) {
-        if (!k.startsWith('party:')) sum += v;
+        if (!k.startsWith('party:') && !k.startsWith('fx:')) sum += v;
       }
     }
     return sum;
@@ -1485,7 +2034,7 @@ class _HomeState extends State<Home> {
       case 'الورديات':
         return table(
             'shifts',
-            ['التاريخ', 'المحطة', 'الفوهة', 'العامل', 'من', 'إلى', 'القيمة', 'الآجل'],
+            ['التاريخ', 'المحطة', 'الفوهة', 'العامل', 'من', 'إلى', 'القيمة', 'آجل وعملات'],
             (r) => [day(r), place('${r['station_id']}'), '${r['nozzle']}', '${r['worker']}', fmt(r['prev']), fmt(r['curr']), fmt(r['total']), fmt(r['credit'])]);
       case 'الفواتير':
         return table(
@@ -1544,8 +2093,9 @@ class _HomeState extends State<Home> {
     }
   }
 
-  Future<void> view(String name) async {
-    final (headers, rows) = await report(name);
+  Future<void> view(String name,
+      [(List<String>, List<List<String>>)? data]) async {
+    final (headers, rows) = data ?? await report(name);
     if (!mounted) return;
     Color tint(List<String> r) {
       final x = r.join(' ');
@@ -1750,7 +2300,7 @@ class _HomeState extends State<Home> {
     });
   }
 
-  Future<(List<String>, List<List<String>>)> statement(String key) async {
+  Future<List<(String, String, num)>> statement(String key) async {
     final items = <(String, String, num)>[];
     void add(Object? date, String text, num v) {
       if (v.abs() > 0.001) items.add(('${date ?? ''}', text, v));
@@ -1825,54 +2375,306 @@ class _HomeState extends State<Home> {
       final other = real - items.fold<num>(0, (a, e) => a + e.$3);
       if (other.abs() > 0.01) items.insert(0, ('', 'رصيد سابق', other));
     }
-    num balance = 0;
+    return items;
+  }
+
+  Future<List<(String, List<(String, String, num)>)>> ledgers(
+      String key, String cur) async {
+    final id = key.substring(key.indexOf(':') + 1);
+    if (key.startsWith('stock:')) {
+      final moves = <(String, String, String, num)>[];
+      void add(Object? d, Object? fuel, String text, num q) =>
+          moves.add(('${d ?? ''}', '$fuel', text, q));
+      for (final m in await db.query('stock_moves')) {
+        final q = m['qty'] as num;
+        final transfer = m['type'] == 'تحويل مخزني';
+        final text = '${m['type']} ${m['note'] ?? ''}';
+        if (m['from_loc'] == id) {
+          add(m['created_at'], m['fuel'], text, transfer ? -q : q);
+        }
+        if (transfer && m['to_loc'] == id) {
+          add(m['created_at'], m['fuel'], text, q);
+        }
+      }
+      for (final r in await db.query('invoices')) {
+        if ((r['loc'] ?? r['station_id']) != id) continue;
+        final q = r['qty'] as num;
+        final inward = r['type'] == 'شراء' || r['type'] == 'مرتجع بيع';
+        add(r['created_at'], r['fuel'], 'فاتورة ${r['type']} ${r['party']}',
+            inward ? q : -q);
+      }
+      for (final r in await db.query('shifts')) {
+        if (r['station_id'] != id || r['fuel'] == null) continue;
+        add(r['created_at'], r['fuel'], 'وردية ${r['worker']}',
+            (r['prev'] as num) - (r['curr'] as num));
+      }
+      moves.sort((a, b) => a.$1.compareTo(b.$1));
+      final stock =
+          await db.query('stock', where: 'station_id = ?', whereArgs: [id]);
+      final result = <(String, List<(String, String, num)>)>[];
+      for (final f in fuels) {
+        final items = [
+          for (final m in moves)
+            if (m.$2 == f) (m.$1, m.$3, m.$4)
+        ];
+        num real = 0;
+        for (final r in stock.where((r) => r['fuel'] == f)) {
+          real += r['qty'] as num;
+        }
+        final other = real - items.fold<num>(0, (a, e) => a + e.$3);
+        if (other.abs() > 0.001) items.insert(0, ('', 'رصيد سابق', other));
+        result.add((f, items));
+      }
+      return result;
+    }
+    return [
+      if (cur == 'all' || cur == 'YER') ('يمني', await statement(key)),
+      if (key.startsWith('box:'))
+        for (final c in currencies.entries)
+          if (cur == 'all' || cur == c.key)
+            (
+              c.value,
+              [
+                for (final r in await db.query('fx',
+                    where: 'box = ? AND cur = ?',
+                    whereArgs: [id, c.key],
+                    orderBy: 'created_at'))
+                  (
+                    '${r['created_at']}',
+                    '${r['shift_id'] == null ? 'شراء عملة' : 'بيع وقود'} بصرف ${fmt(r['rate'])}',
+                    r['qty'] as num
+                  )
+              ]
+            )
+    ];
+  }
+
+  Future<(List<String>, List<List<String>>)> buildStatement(
+      Map<String, String> labels,
+      String? account,
+      String mode,
+      String cur,
+      String from,
+      String to) async {
+    final total = mode == 'total';
+    final isStock = account?.startsWith('stock:') ?? false;
+    final keys = account != null
+        ? [account]
+        : labels.keys.where((k) => !k.startsWith('stock:')).toList();
+    final lo = mode == 'range' ? from : '';
+    final hi = mode == 'range'
+        ? to
+        : mode == 'today'
+            ? now().substring(0, 10)
+            : '9999';
+    final rows = <List<String>>[];
+    final grand = <String, (num, num, num)>{};
+    String sideOf(num v) => v < 0
+        ? (isStock ? 'سالب' : 'دائن')
+        : (isStock ? '' : 'مدين');
+    List<String> line(String date, String name, String text, String unit,
+            num debit, num credit, num balance) =>
+        [
+          if (!total) date,
+          if (total || account == null) name,
+          if (!total) text,
+          unit,
+          fmt(debit),
+          fmt(credit),
+          fmt(balance.abs()),
+          sideOf(balance)
+        ];
+    for (final k in keys) {
+      for (final (unit, items) in await ledgers(k, cur)) {
+        num opening = 0, debit = 0, credit = 0;
+        final inside = <(String, String, num)>[];
+        for (final (date, text, v) in items) {
+          final day = date.length > 10 ? date.substring(0, 10) : date;
+          if (day.compareTo(lo) < 0) {
+            opening += v;
+          } else if (day.compareTo(hi) <= 0) {
+            inside.add((day, text, v));
+          }
+        }
+        if (inside.isEmpty && opening == 0) continue;
+        final name = labels[k]!;
+        var balance = opening;
+        if (!total && opening != 0) {
+          rows.add(line(from, name, 'رصيد سابق', unit, 0, 0, opening));
+        }
+        for (final (day, text, v) in inside) {
+          balance += v;
+          v > 0 ? debit += v : credit -= v;
+          if (!total) {
+            rows.add(line(
+                day, name, text, unit, v > 0 ? v : 0, v < 0 ? -v : 0, balance));
+          }
+        }
+        rows.add(total
+            ? line('', name, '', unit, debit, credit, balance)
+            : line('', name, 'الإجمالي', unit, debit, credit, balance));
+        final g = grand[unit] ?? (0, 0, 0);
+        grand[unit] = (g.$1 + debit, g.$2 + credit, g.$3 + balance);
+      }
+    }
+    if (account == null) {
+      for (final e in grand.entries) {
+        rows.add(total
+            ? line('', 'الإجمالي العام', '', e.key, e.value.$1, e.value.$2,
+                e.value.$3)
+            : line('', '', 'الإجمالي العام', e.key, e.value.$1, e.value.$2,
+                e.value.$3));
+      }
+    }
     return (
-      ['التاريخ', 'البيان', 'مدين', 'دائن', 'الرصيد'],
       [
-        for (final (date, text, v) in items)
-          [
-            date.length > 10 ? date.substring(0, 10) : date,
-            text,
-            fmt(v > 0 ? v : 0),
-            fmt(v < 0 ? -v : 0),
-            '${fmt((balance += v).abs())} ${balance < 0 ? 'دائن' : 'مدين'}'
-          ]
-      ]
+        if (!total) 'التاريخ',
+        if (total || account == null) 'الحساب',
+        if (!total) 'البيان',
+        isStock ? 'الوحدة' : 'العملة',
+        isStock ? 'وارد' : 'مدين',
+        isStock ? 'منصرف' : 'دائن',
+        'الرصيد',
+        'الحالة'
+      ],
+      rows
     );
   }
 
   Future<void> statementForm([String? key]) async {
-    final all = await accounts();
-    await form('كشف حساب', [
-      Field('acc', 'الحساب', options: all, initial: key ?? ''),
-      Field('format', 'العرض',
-          options: {'view': 'على الشاشة', 'pdf': 'PDF', 'xlsx': 'Excel'}),
-    ], (v) async {
-      final title = 'كشف حساب ${all[v['acc']]}';
-      final (headers, rows) = await statement(v['acc']!);
-      if (v['format'] != 'view') {
-        await shareReport(title, headers, rows, v['format']!);
-        return;
-      }
-      Future.delayed(Duration.zero, () {
-        if (!mounted) return;
-        showDialog(
-            context: context,
-            builder: (c) => AlertDialog(
-                  title: Text(title),
-                  content: SizedBox(
-                      width: double.maxFinite,
-                      child: ListView(shrinkWrap: true, children: [
-                        if (rows.isEmpty) const Text('لا توجد حركة'),
-                        for (final r in rows)
-                          ListTile(
-                              title: Text(r[1]),
-                              subtitle: Text(
-                                  '${r[0]}\nمدين ${r[2]} | دائن ${r[3]}\nالرصيد ${r[4]}')),
-                      ])),
-                ));
-      });
-    });
+    final labels = {
+      ...await accounts(),
+      for (final l in places().entries) 'stock:${l.key}': 'مخزون ${l.value}'
+    };
+    var account = key, mode = 'detail', cur = 'all', busy = false;
+    final today = now().substring(0, 10);
+    var from = '${today.substring(0, 8)}01', to = today;
+    if (!mounted) return;
+    await showDialog<void>(
+        context: context,
+        builder: (c) => StatefulBuilder(builder: (c, redraw) {
+              Widget dateTile(
+                      String label, String value, void Function(String) change) =>
+                  ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.calendar_month),
+                      title: Text('$label $value'),
+                      onTap: () async {
+                        final d = await showDatePicker(
+                            context: c,
+                            initialDate: DateTime.parse(value),
+                            firstDate: DateTime(2020),
+                            lastDate: DateTime(2100));
+                        if (d != null) {
+                          redraw(
+                              () => change(d.toIso8601String().substring(0, 10)));
+                        }
+                      });
+              Widget choice(String label, Map<String, String> options,
+                      String value, void Function(String) change) =>
+                  DropdownButtonFormField<String>(
+                      key: ValueKey(label),
+                      initialValue: value,
+                      isExpanded: true,
+                      decoration: InputDecoration(labelText: label),
+                      items: [
+                        for (final o in options.entries)
+                          DropdownMenuItem(value: o.key, child: Text(o.value))
+                      ],
+                      onChanged: (v) => redraw(() => change(v!)));
+              Future<void> issue(String output) async {
+                if (busy) return;
+                busy = true;
+                try {
+                  if (account == '') {
+                    throw StateError('اختر الحساب من القائمة أو امسح البحث');
+                  }
+                  if (mode == 'range' && from.compareTo(to) > 0) {
+                    throw StateError('تاريخ البداية بعد تاريخ النهاية');
+                  }
+                  final data = await buildStatement(
+                      labels, account, mode, cur, from, to);
+                  if (data.$2.isEmpty) {
+                    throw StateError('لا توجد حركة مطابقة لهذا الاختيار');
+                  }
+                  final title =
+                      'كشف ${account == null ? 'كل الحسابات' : labels[account]}${mode == 'range' ? ' من $from إلى $to' : mode == 'today' ? ' حتى $today' : ''}';
+                  if (output == 'view') {
+                    await view(title, data);
+                  } else {
+                    await shareReport(title, data.$1, data.$2, output);
+                  }
+                } catch (e) {
+                  message(e);
+                } finally {
+                  busy = false;
+                }
+              }
+
+              return AlertDialog(
+                title: const Text('كشف حساب'),
+                content: SizedBox(
+                    width: double.maxFinite,
+                    child: SingleChildScrollView(
+                        child:
+                            Column(mainAxisSize: MainAxisSize.min, children: [
+                      Autocomplete<String>(
+                          initialValue: TextEditingValue(
+                              text: key == null ? '' : labels[key] ?? ''),
+                          displayStringForOption: (k) => labels[k]!,
+                          optionsBuilder: (e) => labels.keys.where(
+                              (k) => labels[k]!.contains(e.text.trim())),
+                          onSelected: (k) => account = k,
+                          fieldViewBuilder: (c, text, focus, submit) =>
+                              TextField(
+                                  controller: text,
+                                  focusNode: focus,
+                                  decoration: const InputDecoration(
+                                      labelText: 'بحث باسم الحساب (فارغ = الكل)',
+                                      prefixIcon: Icon(Icons.search)),
+                                  onChanged: (v) => account =
+                                      v.trim().isEmpty ? null : '')),
+                      choice(
+                          'نطاق التقرير',
+                          {
+                            'detail': 'الجميع تفصيلي',
+                            'total': 'الجميع إجمالي',
+                            'range': 'من تاريخ إلى تاريخ',
+                            'today': 'حتى اليوم'
+                          },
+                          mode,
+                          (v) => mode = v),
+                      choice(
+                          'العملة',
+                          {
+                            'all': 'الكل',
+                            'YER': 'يمني',
+                            'SAR': 'سعودي',
+                            'USD': 'دولار',
+                            'OMR': 'عماني'
+                          },
+                          cur,
+                          (v) => cur = v),
+                      if (mode == 'range') ...[
+                        dateTile('من', from, (v) => from = v),
+                        dateTile('إلى', to, (v) => to = v),
+                      ],
+                    ]))),
+                actions: [
+                  TextButton(
+                      onPressed: () => Navigator.pop(c),
+                      child: const Text('إغلاق')),
+                  TextButton(
+                      onPressed: () => issue('view'),
+                      child: const Text('عرض')),
+                  TextButton(
+                      onPressed: () => issue('xlsx'),
+                      child: const Text('Excel')),
+                  FilledButton(
+                      onPressed: () => issue('pdf'), child: const Text('PDF')),
+                ],
+              );
+            }));
   }
 
   Future<void> accrued(bool paying) async {
@@ -1990,7 +2792,7 @@ class _HomeState extends State<Home> {
         final valid = (await test.query('sqlite_master',
                     where: "name = 'cashboxes'"))
                 .isNotEmpty &&
-            await test.getVersion() <= 7;
+            await test.getVersion() <= 8;
         await test.close();
         if (!valid) throw StateError('الملف ليس نسخة صالحة من هذا التطبيق');
         await db.close();
@@ -2080,12 +2882,23 @@ class _HomeState extends State<Home> {
                 fuelColor(n['fuel']),
                 () => closeShift(n),
                 () => editNozzle(n)),
+          tile(
+              'الوردية اليومية (مبيعات اليوم)',
+              shifts
+                  .where((r) => '${r['created_at']}'
+                      .startsWith(now().substring(0, 10)))
+                  .fold<num>(0, (a, r) => a + (r['total'] as num)),
+              Icons.today,
+              const Color(0xFF283593),
+              dailyShift,
+              null,
+              true),
         ]),
         head('سجل الورديات: اضغط للتعديل، ومطولاً للإلغاء'),
         for (final s in shifts)
           row(
               '${s['worker']} - ${s['nozzle']}',
-              '${day(s['created_at'])}\nمن ${fmt(s['prev'])} إلى ${fmt(s['curr'])}، آجل ${fmt(s['credit'])}'
+              '${day(s['created_at'])}\nمن ${fmt(s['prev'])} إلى ${fmt(s['curr'])}، آجل وعملات ${fmt(s['credit'])}'
                   '${s['actual'] == null ? '' : '\nالنقد ${fmt(s['actual'])}، الفرق ${fmt((s['actual'] as num) - (s['total'] as num) + (s['credit'] as num))}'}'
                   '${s['log'] ?? ''}',
               fmt(s['total']),
@@ -2152,6 +2965,13 @@ class _HomeState extends State<Home> {
             tile('${b['name']}', b['balance'], Icons.account_balance_wallet,
                 b['station_id'] == null ? const Color(0xFF4527A0) : brand,
                 () => statementForm('box:${b['id']}'), () => rename(b)),
+          for (final r in await db.rawQuery(
+              'SELECT box, cur, SUM(qty) q FROM fx GROUP BY box, cur'))
+            tile(
+                '${currencies[r['cur']]} - ${boxes.where((b) => b['id'] == r['box']).map((b) => b['name']).join()}',
+                r['q'],
+                Icons.currency_exchange,
+                const Color(0xFF00695C)),
         ]),
         Wrap(children: [button('حركة الصناديق', () => view('حركة الصناديق'))]),
       ];
